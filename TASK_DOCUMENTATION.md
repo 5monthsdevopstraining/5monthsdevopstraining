@@ -105,6 +105,8 @@ Do not put AWS access keys or GitHub tokens in the repository.
 Dockerfile
 Dockerfile.jenkins
 Jenkinsfile
+README.md
+RUNBOOK.md
 TASK_DOCUMENTATION.md
 app/
   Controllers/
@@ -113,11 +115,19 @@ app/
   appsettings.json
   dotnet.csproj
   Program.cs
-jenkins/casc.yaml
+jenkins/
+  casc.yaml
+  sonar-scan.sh
 k8s/
   deployment.yaml
   service.yaml
   serviceaccount.yaml
+tests/
+  dotnet.Tests/
+    ApiIntegrationTests.cs
+    DatabaseControllerTests.cs
+    FilesControllerTests.cs
+    dotnet.Tests.csproj
 modules/
   bastion/
   ecr/
@@ -1019,3 +1029,162 @@ Do not run destroy against shared or production state without approval.
 - Git changes are committed
 - Branch is pushed to GitHub
 - Cleanup plan is understood
+
+
+---
+
+## 24. Complete From-Scratch, Line-by-Line Implementation Guide
+
+This section explains **every component from scratch**, including how each file and line works, how to build the entire platform step by step from zero, and how data flows end to end.
+
+---
+
+### Phase 1: Building the AWS Infrastructure from Scratch (Terraform)
+
+#### 1.1. Provider & Remote State (`versions.tf`, `backend.tf`)
+* **`versions.tf`**:
+  * `required_version = ">= 1.5.0"` enforces Terraform CLI compatibility.
+  * `required_providers` pins `hashicorp/aws` (`~> 5.80`), `hashicorp/tls` (`~> 4.0`, used to fetch the EKS OIDC TLS certificate thumbprint), and `hashicorp/random` (`~> 3.6`, used to generate cryptographically random passwords for RDS and Jenkins).
+  * `provider "aws"` sets the target `region` (`ap-south-1`) and applies `default_tags` (`Project`, `Environment`, `ManagedBy`) to every AWS resource automatically.
+* **`backend.tf`**:
+  * Configures `backend "s3"` with `use_lockfile = true` so Terraform state (`dotnet-app/dev/terraform.tfstate`) is stored remotely in S3 with native lockfiles preventing concurrent edits.
+
+#### 1.2. Root Orchestration (`main.tf`)
+1. `data "aws_availability_zones" "available"` dynamically queries healthy AZs in `ap-south-1`.
+2. `resource "terraform_data" "configuration_validation"` runs preconditions before provisioning: verifies equal counts of public/private subnets and at least 2 private subnets for multi-AZ EKS.
+3. **`module "networking"` (`modules/networking/main.tf`)**:
+   * `aws_vpc.this` creates a `10.0.0.0/16` VPC with DNS hostnames enabled.
+   * `aws_internet_gateway.this` attaches internet ingress/egress to the VPC.
+   * `aws_subnet.public` creates 2 public subnets (`10.0.0.0/24`, `10.0.1.0/24`) tagged with `kubernetes.io/role/elb = 1` so Kubernetes knows where to place public LoadBalancers.
+   * `aws_subnet.private` creates 2 private subnets (`10.0.10.0/24`, `10.0.11.0/24`) tagged with `kubernetes.io/role/internal-elb = 1`.
+   * `aws_eip.nat` + `aws_nat_gateway.this` places a NAT Gateway in the public subnet so private EKS nodes and Bastion can pull Docker images and OS updates without having public IPs.
+   * `aws_route_table.public` routes `0.0.0.0/0` to the IGW; `aws_route_table.private` routes `0.0.0.0/0` to the NAT Gateway.
+4. **`module "ecr"` (`modules/ecr/main.tf`)**:
+   * `aws_ecr_repository.this` creates `dotnet-app-dev/dotnet-app` with `scan_on_push = true` and `force_delete = true`.
+   * `aws_ecr_lifecycle_policy.this` automatically expires old images beyond the latest 10.
+5. **`module "s3"` (`modules/s3/main.tf`)**:
+   * `aws_s3_bucket.this` creates `dotnet-app-dev-artifacts`.
+   * `aws_s3_bucket_public_access_block.this` blocks all 4 public access vectors.
+   * `aws_s3_bucket_versioning.this` enables versioning; `aws_s3_bucket_server_side_encryption_configuration.this` enforces `AES256` encryption.
+6. **`module "rds"` (`modules/rds/main.tf`)**:
+   * `random_password.postgres` generates a 24-character password.
+   * `aws_security_group.postgres` allows TCP `5432` **only** from `10.0.0.0/16` (VPC CIDR).
+   * `aws_db_subnet_group.postgres` places RDS across the private subnets.
+   * `aws_db_instance.postgres` provisions PostgreSQL 16 (`db.t4g.micro`, `publicly_accessible = false`, encrypted `gp3` storage).
+   * `aws_secretsmanager_secret.postgres` + `secret_version` stores `{host, port, dbname, username, password}` in Secrets Manager (`dotnet-app-dev-postgres-credentials`).
+7. **`module "bastion"` (`modules/bastion/main.tf`)**:
+   * Provisions an Amazon Linux 2023 EC2 instance inside a private subnet with `AmazonSSMManagedInstanceCore` (zero SSH keys/ports needed) and `eks:DescribeCluster` permissions for private `kubectl` and `psql` administration.
+8. **`module "jenkins"` (`modules/jenkins/main.tf`)**:
+   * `aws_security_group.jenkins` opens TCP `8080` (Jenkins UI), `9000` (SonarQube UI), and `22` (SSH).
+   * `aws_iam_role.jenkins` grants EC2 permissions for ECR push/pull, `eks:DescribeCluster`, SSM, and `secretsmanager:GetSecretValue` on the RDS secret.
+   * `user_data` bootstraps the EC2 host on boot:
+     * Installs `docker`, `git`, `amazon-ssm-agent`.
+     * Allocates a **4 GB swapfile** (`/swapfile`) and sets `vm.max_map_count=262144` (required by SonarQube's Elasticsearch on `t3.micro`).
+     * Clones branch `manoj-eks-jenkins` into `/opt/jenkins`.
+     * Creates Docker bridge network `ci-net` so Jenkins, SonarQube, and ephemeral scanner containers resolve each other by name.
+     * Builds `Dockerfile.jenkins` and starts `jenkins` (`:8080`) and `sonarqube:lts-community` (`:9000`) on `ci-net`.
+9. **`module "eks"` (`modules/eks/main.tf`, `modules/eks/iam.tf`)**:
+   * `aws_eks_cluster.this` provisions Kubernetes `1.33` with `endpoint_private_access = true`, `endpoint_public_access = false`, and `authentication_mode = "API"`.
+   * `aws_vpc_security_group_ingress_rule.api` allows TCP `443` to the private EKS API from Jenkins and Bastion security groups.
+   * `aws_eks_node_group.this` launches `t3.micro` AL2023 worker nodes in the private subnets.
+   * `aws_eks_addon.this` installs `vpc-cni`, `kube-proxy`, and `coredns`.
+   * `aws_iam_openid_connect_provider.this` registers the EKS OIDC issuer with AWS IAM.
+   * `aws_iam_role.app_s3` + `aws_iam_role_policy.app_s3` creates the IRSA role (`dotnet-app-dev-eks-app-s3`) trusting `system:serviceaccount:default:dotnet-app` via `sts:AssumeRoleWithWebIdentity`, granting `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, and `s3:ListBucket` on `dotnet-app-dev-artifacts`.
+   * `aws_eks_access_entry.admin` + `aws_eks_access_policy_association.admin` grants `AmazonEKSClusterAdminPolicy` to Jenkins and Bastion IAM roles.
+
+---
+
+### Phase 2: Building the .NET 8 Application & Tests from Scratch
+
+#### 2.1. Startup & Swagger (`app/Program.cs`)
+* Lines 6–8: Registers MVC Controllers, Endpoints API Explorer, and `Swashbuckle.AspNetCore` (`AddSwaggerGen()`) to auto-generate `/swagger/v1/swagger.json` and `/swagger/index.html`.
+* Lines 10–12: Reads `AWS:Region` and registers `IAmazonS3` as a singleton `AmazonS3Client` (which automatically discovers IRSA OIDC credentials at runtime via `AWSSDK.SecurityToken`).
+* Lines 16–18: Enables Swagger middleware (`UseSwagger()`, `UseSwaggerUI()`) and maps controller routes (`MapControllers()`).
+* Line 22: `public partial class Program { }` exposes the entry point to `WebApplicationFactory<Program>` for integration testing.
+
+#### 2.2. Database Health Endpoint (`app/Controllers/DatabaseController.cs`)
+* `[HttpGet("connection")]` (`GET /api/database/connection`):
+  * Reads `ConnectionStrings:Rds` from `IConfiguration` (which maps the env var `ConnectionStrings__Rds`).
+  * Opens an `NpgsqlConnection`, runs `SELECT 1`, and returns `200 OK` (`{"status":"connected"}`) or `503 Service Unavailable` on failure.
+
+#### 2.3. Dual S3 + RDS File Controller (`app/Controllers/FilesController.cs`)
+* `EnsureTableCreatedAsync`: Uses a `SemaphoreSlim` lock to run `CREATE TABLE IF NOT EXISTS uploaded_files (...)` once on startup.
+* `[HttpPost("upload")]` (`POST /api/files/upload`):
+  1. Validates file is non-empty and <= 10 MB, and checks `S3:BucketName` & `ConnectionStrings:Rds`.
+  2. Generates a GUID key (`training-uploads/<guid><ext>`) and uploads the stream to S3 via `s3.PutObjectAsync`.
+  3. Inserts metadata (`id`, `file_name`, `s3_bucket_name`, `s3_object_key`, `content_type`, `file_size`, `uploaded_at`) into RDS PostgreSQL.
+  4. **Compensating Rollback:** If PostgreSQL fails, the `catch` block immediately calls `s3.DeleteObjectAsync` so no orphaned files remain in S3.
+* `[HttpGet]` (`GET /api/files`): Queries the latest 50 rows from `uploaded_files`.
+* `[HttpGet("{id:guid}")]` (`GET /api/files/{id}`): Looks up the S3 bucket & key in PostgreSQL and streams the file back via `s3.GetObjectAsync`.
+
+#### 2.4. Multi-Stage App Container (`Dockerfile`)
+* **Stage 1 (`build`):** Uses `mcr.microsoft.com/dotnet/sdk:8.0`, copies the repo, runs `dotnet restore` and `dotnet publish --configuration Release --output /app/publish /p:UseAppHost=false`.
+* **Stage 2 (`runtime`):** Uses lightweight `mcr.microsoft.com/dotnet/aspnet:8.0`, copies `/app/publish`, exposes `8080`, and runs `exec dotnet "$APP_DLL"`.
+
+#### 2.5. Automated Tests & Code Coverage (`tests/dotnet.Tests/`)
+* `dotnet.Tests.csproj` references `app/dotnet.csproj`, `xunit`, `Moq`, `Microsoft.AspNetCore.Mvc.Testing`, and `coverlet.collector`.
+* `DatabaseControllerTests.cs` tests missing, whitespace, and unreachable DB connection strings.
+* `FilesControllerTests.cs` uses `Moq` to mock `IAmazonS3` and `IFormFile`, testing file validation, S3 failure (`502`), DB failure with compensating S3 delete (`500`), list/download error paths, and DTO mapping.
+* `ApiIntegrationTests.cs` uses `WebApplicationFactory<Program>` to test `/swagger/v1/swagger.json` (`200 OK`) and live HTTP routing.
+
+---
+
+### Phase 3: Building the DevSecOps CI/CD Pipeline from Scratch
+
+#### 3.1. Custom Jenkins Image (`Dockerfile.jenkins`) & JCasC (`jenkins/casc.yaml`)
+* `Dockerfile.jenkins` starts from `jenkins/jenkins:lts`, installs `jq`, `git`, `unzip`, the static **Docker CLI (`27.3.1`)**, **AWS CLI v2**, **`kubectl`**, and **Trivy (`v0.76.2`)**, and pre-installs Jenkins plugins (`configuration-as-code`, `git`, `pipeline-model-definition`, `workflow-aggregator`, `docker-workflow`, `job-dsl`, `sonar`).
+* `jenkins/casc.yaml` automatically creates the `dotnet-eks-cicd` pipeline job pointing to branch `manoj-eks-jenkins`.
+
+#### 3.2. Declarative 7-Stage Pipeline (`Jenkinsfile` & `jenkins/sonar-scan.sh`)
+1. **`Validate`**: Verifies `app/dotnet.csproj`, `aws`, `docker`, `kubectl`, and `trivy`.
+2. **`Trivy FS Scan`**: Runs `trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL` across the repository and archives `trivy-fs-report.txt`.
+3. **`SonarQube Analysis`**:
+   * Waits for `http://sonarqube:9000/api/system/status` (`UP`).
+   * Reads the Jenkins `sonar-token` credential (or auto-generates a token).
+   * Runs `mcr.microsoft.com/dotnet/sdk:8.0` on `--network ci-net` with `--volumes-from jenkins` executing `jenkins/sonar-scan.sh`:
+     1. Installs `default-jre-headless` + `dotnet-sonarscanner`.
+     2. `dotnet sonarscanner begin` with `/d:sonar.login=...` and `/d:sonar.cs.opencover.reportsPaths="**/coverage.opencover.xml"`.
+     3. `dotnet test tests/dotnet.Tests/dotnet.Tests.csproj --configuration Release --collect:"XPlat Code Coverage"` (generates `coverage.opencover.xml`).
+     4. `dotnet sonarscanner end` uploads Roslyn SAST issues and OpenCover coverage to SonarQube.
+4. **`Build Image`**: Fetches the ECR URI, computes `build-${BUILD_NUMBER}-${GIT_COMMIT_SHORT}`, writes `.image-uri`, and runs `docker build`.
+5. **`Trivy Image Scan`**: Scans the built image (`trivy image --severity HIGH,CRITICAL --ignore-unfixed`) and archives `trivy-image-report.txt`.
+6. **`Push to ECR`**: Logs Docker into ECR via `aws ecr get-login-password` and pushes the image.
+7. **`Deploy to EKS`**:
+   * Runs `aws eks update-kubeconfig`.
+   * Pulls RDS credentials from AWS Secrets Manager (`dotnet-app-dev-postgres-credentials`) and creates/updates Kubernetes Secret `dotnet-app-db`.
+   * Substitutes `${IMAGE_URI}` into `k8s/deployment.yaml`.
+   * Applies `k8s/serviceaccount.yaml`, `k8s/service.yaml`, and `k8s/deployment.yaml`, then waits for `kubectl rollout status deployment/dotnet-app --timeout=5m`.
+
+---
+
+### Phase 4: Kubernetes Manifests Line-by-Line (`k8s/`)
+
+* **`k8s/serviceaccount.yaml`**: Creates ServiceAccount `dotnet-app` with annotation `eks.amazonaws.com/role-arn: arn:aws:iam::123806349463:role/dotnet-app-dev-eks-app-s3` so EKS injects the OIDC token into pods.
+* **`k8s/service.yaml`**: Creates a `LoadBalancer` Service with `service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing`, forwarding port `80` to container port `8080`.
+* **`k8s/deployment.yaml`**:
+  * `replicas: 2` with `rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }` (ensures zero pod-slot deadlocks on `t3.micro` nodes).
+  * `serviceAccountName: dotnet-app` attaches the IRSA identity.
+  * Injects `ASPNETCORE_URLS`, `AWS__Region`, `S3__BucketName`, `S3__KeyPrefix`, and `ConnectionStrings__Rds` (via `secretKeyRef` from `dotnet-app-db`).
+  * Configures TCP readiness (`5s` delay) & liveness (`15s` delay) probes on port `8080`, plus CPU/memory requests (`100m`/`128Mi`) and limits (`500m`/`512Mi`).
+
+---
+
+### Phase 5: Step-by-Step Build From Scratch (Execution Order)
+
+```bash
+# 1. Authenticate AWS CLI and export credentials for Terraform
+aws login
+export AWS_STS_REGIONAL_ENDPOINTS=regional AWS_EC2_METADATA_DISABLED=true
+eval "$(aws configure export-credentials --format env)"
+
+# 2. Initialize Terraform remote backend
+terraform init -backend-config=backend.hcl
+
+# 3. Create S3 module first (resolves IRSA count dependency), then full stack
+terraform apply -target=module.s3 -auto-approve
+terraform apply -auto-approve
+
+# 4. Open Jenkins (:8080) & SonarQube (:9000), create 'sonar-token' credential in Jenkins
+# 5. Run 'dotnet-eks-cicd' pipeline -> validates, scans (Trivy + SonarQube + OpenCover), builds, pushes to ECR, deploys to EKS
+# 6. Test live Swagger UI at http://<LOAD_BALANCER_DNS>/swagger/index.html
+```
