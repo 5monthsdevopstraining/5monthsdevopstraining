@@ -1,0 +1,21 @@
+# .NET build files
+**/bin/
+**/obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Logs
+*.log
+
+# Environment and secrets
+.env
+.env.*
+!*.env.example
+appsettings.Production.json
+
+# Terraform state (if added later)
+*.tfstate
+*.tfstate.*
