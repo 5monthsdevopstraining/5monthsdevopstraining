@@ -1,7 +1,7 @@
-# Jenkins Configuration as Code, rendered by eks/terraform/jenkins.tf to /var/lib/jenkins/casc.yaml.
+# Jenkins Configuration as Code, rendered by eks/terraform/modules/jenkins to /var/lib/jenkins/casc.yaml.
 # Jenkins applies it at every start, so change it here (and terraform apply), not in the UI.
 jenkins:
-  systemMessage: "EKS sample app CI/CD - configured by Terraform (eks/terraform/jenkins.tf)"
+  systemMessage: "EKS sample app CI/CD - configured by Terraform (eks/terraform/modules/jenkins)"
   numExecutors: 1
   securityRealm:
     local:
@@ -13,7 +13,7 @@ jenkins:
     loggedInUsersCanDoAnything:
       allowAnonymousRead: false
 
-# SonarQube token. Skipped while var.sonar_token is empty (first apply, before the token exists),
+# SonarQube token. Skipped while sonar_token is empty (first apply, before the token exists),
 # so Jenkins still starts. Create the token in the SonarQube UI, set sonar_token, apply again.
 %{ if sonar_token != "" }
 credentials:
@@ -31,7 +31,7 @@ unclassified:
   location:
     url: "${jenkins_url}"
   # The name must match withSonarQubeEnv('sonarqube') in eks/Jenkinsfile.
-  # SonarQube runs in Docker on this same host (scripts/deployer.sh).
+  # SonarQube runs in Docker on this same host (modules/deployer/scripts/deployer.sh).
   sonarGlobalConfiguration:
     installations:
       - name: "sonarqube"

@@ -41,7 +41,7 @@ variable "vpc_cidr" {
 ########## EKS ##########
 
 variable "kubernetes_version" {
-  description = "EKS Kubernetes version (keep KUBECTL_VERSION in scripts/deployer.sh within one minor version)"
+  description = "EKS Kubernetes version (keep KUBECTL_VERSION in modules/deployer/scripts/deployer.sh within one minor version)"
   type        = string
   default     = "1.37"
 }
@@ -76,7 +76,7 @@ variable "deployer_instance_type" {
 }
 
 variable "admin_cidrs" {
-  description = "CIDRs allowed to SSH into the deployer EC2 and open Jenkins (port 8080). [] = only your current public IP (looked up at plan time)"
+  description = "CIDRs allowed to SSH into the deployer EC2 and open Jenkins (8080) and SonarQube (9000). [] = only your current public IP (looked up at plan time)"
   type        = list(string)
   default     = []
 }
@@ -115,8 +115,11 @@ variable "console_admin_arns" {
   default     = []
 }
 
+########## SonarQube ##########
+
 variable "sonar_token" {
-  type      = string
-  sensitive = true
-  default   = ""
+  description = "SonarQube analysis token for Jenkins. Leave \"\" on the first apply, create it in the SonarQube UI, then apply again"
+  type        = string
+  sensitive   = true
+  default     = ""
 }

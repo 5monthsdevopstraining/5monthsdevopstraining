@@ -1,9 +1,9 @@
 #!/bin/bash
 # User data for the EKS deployer EC2 (Amazon Linux 2023: AWS CLI v2 is preinstalled).
 # Installs docker, kubectl, helm, jq, git, Trivy, SonarQube (container) and Jenkins (with its plugins).
-# Jenkins is only enabled here, not started: eks/terraform/jenkins.tf writes its config
+# Jenkins is only enabled here, not started: the jenkins module (eks/terraform/modules/jenkins) writes its config
 # (admin user, pipeline job) over SSH and then starts it.
-# eks/terraform/jenkins.tf and deploy.tf wait (over SSH) for /var/lib/eks-deployer-ready.
+# The jenkins module waits (over SSH) for /var/lib/eks-deployer-ready.
 set -euxo pipefail
 exec > >(tee /var/log/user-data.log) 2>&1
 
@@ -39,7 +39,7 @@ tar xzf /tmp/helm.tgz -C /tmp && mv /tmp/linux-amd64/helm /usr/local/bin/helm &&
 # deploy-app.sh is run by Terraform (as root) and by Jenkins: this lock makes them take turns
 install -m 0666 /dev/null /var/lib/eks-deploy.lock
 
-########## Trivy (used by the Jenkins pipeline) ##########
+########## Trivy (used by the Jenkins pipeline: fails the build on HIGH/CRITICAL findings) ##########
 
 until curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
   | sh -s -- -b /usr/local/bin; do
@@ -64,7 +64,6 @@ if ! docker ps -a --format '{{.Names}}' | grep -qx sonarqube; then
   docker run -d --name sonarqube --restart unless-stopped \
     -p 9000:9000 \
     -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true \
-    -e SONAR_VALIDATEWEBHOOKS=false \
     -v sonarqube_data:/opt/sonarqube/data \
     -v sonarqube_extensions:/opt/sonarqube/extensions \
     -v sonarqube_logs:/opt/sonarqube/logs \
@@ -80,7 +79,7 @@ done
 
 # configuration-as-code: config from casc.yaml | job-dsl: creates the pipeline job
 # workflow-aggregator: pipelines | git + github: checkout and the push webhook
-# sonar: SonarQube Scanner (withSonarQubeEnv, waitForQualityGate)
+# sonar: SonarQube server + token for withSonarQubeEnv in eks/Jenkinsfile
 until java -jar /opt/jenkins-plugin-manager.jar \
   --war /usr/share/java/jenkins.war \
   --plugin-download-directory /var/lib/jenkins/plugins \

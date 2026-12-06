@@ -1,8 +1,13 @@
 // Pipeline for the private EKS deployment. Jenkins runs on the deployer EC2 inside the EKS VPC
-// (eks/terraform/jenkins.tf creates the job "eks-sample-app" that points here).
+// (eks/terraform/modules/jenkins creates the job "eks-sample-app" that points here).
 // Every push to the branch (GitHub webhook, or polling every 2 minutes) runs:
-//   Trivy source scan -> SonarQube analysis + quality gate -> Trivy image scan ->
-//   build/push to ECR and roll out to the cluster with eks/scripts/deploy-app.sh.
+//
+//   Trivy source scan -> SonarQube analysis -> SonarQube gate -> build image -> Trivy image scan -> deploy
+//
+// Each scan is a gate: a HIGH or CRITICAL finding fails the build and the later stages (and so
+// the deploy) are skipped. The cluster only ever gets an image that passed every scan.
+//   Trivy     : eks/scripts/ci/trivy-scan.sh  (accepted findings: .trivyignore in the repo root)
+//   SonarQube : eks/scripts/ci/sonar-gate.sh  (quality gate + no open HIGH/BLOCKER issues)
 // Cluster, ECR, S3 and RDS settings come from /etc/eks-deploy.env (written by Terraform).
 
 pipeline {
@@ -21,42 +26,40 @@ pipeline {
   }
 
   environment {
-    SONAR_PROJECT = 'eks-sample-app'
-    APP_DIR       = 'app'                       // folder with the Dockerfile and .NET project
-    SCAN_IMAGE    = "scan-candidate:${BUILD_NUMBER}"
+    SONAR_PROJECT  = 'eks-sample-app'
+    APP_DIR        = 'app'                          // folder with the Dockerfile and .NET project
+    IMAGE          = "eks-sample-app:ci-${BUILD_NUMBER}"
+    TRIVY_SEVERITY = 'HIGH,CRITICAL'
   }
 
   stages {
     stage('Trivy: source scan') {
       steps {
-        // NuGet dependencies, hardcoded secrets, Dockerfile/Terraform/k8s misconfigurations.
-        // exit-code 0 = report only; change to 1 once existing findings are fixed.
-        sh '''
-          trivy fs --scanners vuln,secret,misconfig \
-            --severity HIGH,CRITICAL --skip-dirs .terraform \
-            --exit-code 0 --format table .
-        '''
+        // Hardcoded secrets, Dockerfile/Terraform/Kubernetes misconfigurations in app/ and eks/
+        sh 'bash eks/scripts/ci/trivy-scan.sh source'
       }
     }
 
-    stage('SonarQube analysis') {
+    stage('SonarQube: analysis') {
       steps {
         withSonarQubeEnv('sonarqube') {
           // SonarScanner for .NET inside the SDK image: begin -> build -> end.
           // The scanner needs Java, which the SDK image does not include.
-          // CHECK: match the sdk tag to your app's target framework.
+          // The container runs as root: the trap gives the files it writes back to jenkins,
+          // otherwise cleanWs() can't delete them and the next checkout fails.
           sh '''
             docker run --rm --network host \
-              -e SONAR_HOST_URL="$SONAR_HOST_URL" \
-              -e SONAR_TOKEN="$SONAR_AUTH_TOKEN" \
+              -e SONAR_HOST_URL -e SONAR_TOKEN="$SONAR_AUTH_TOKEN" -e SONAR_PROJECT \
+              -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
               -v "$WORKSPACE:/src" -w "/src/$APP_DIR" \
-              mcr.microsoft.com/dotnet/sdk:10.0 bash -c '
-                apt-get update -qq && apt-get install -y -qq default-jre-headless &&
-                export PATH="$PATH:/root/.dotnet/tools" &&
-                dotnet tool install --global dotnet-sonarscanner &&
-                dotnet sonarscanner begin /k:"'"$SONAR_PROJECT"'" \
-                  /d:sonar.host.url="$SONAR_HOST_URL" /d:sonar.token="$SONAR_TOKEN" &&
-                dotnet build -c Release &&
+              mcr.microsoft.com/dotnet/sdk:10.0 bash -euo pipefail -c '
+                trap "chown -R $HOST_UID:$HOST_GID /src" EXIT
+                apt-get update -qq && apt-get install -y -qq default-jre-headless >/dev/null
+                export PATH="$PATH:/root/.dotnet/tools"
+                dotnet tool install --global dotnet-sonarscanner
+                dotnet sonarscanner begin /k:"$SONAR_PROJECT" \
+                  /d:sonar.host.url="$SONAR_HOST_URL" /d:sonar.token="$SONAR_TOKEN"
+                dotnet build -c Release
                 dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
               '
           '''
@@ -64,37 +67,47 @@ pipeline {
       }
     }
 
-    stage('Quality gate') {
+    stage('SonarQube: gate') {
       steps {
-        timeout(time: 5, unit: 'MINUTES') {
-          waitForQualityGate abortPipeline: true
+        withSonarQubeEnv('sonarqube') {
+          // Waits for SonarQube to process the analysis, then fails on a failed quality gate
+          // or on any open HIGH/BLOCKER issue (bugs, vulnerabilities, code smells)
+          sh 'bash eks/scripts/ci/sonar-gate.sh "$APP_DIR/.sonarqube/out/.sonar/report-task.txt"'
         }
+      }
+    }
+
+    stage('Build image') {
+      steps {
+        sh 'docker build -t "$IMAGE" "$APP_DIR"'
       }
     }
 
     stage('Trivy: image scan') {
       steps {
-        // Builds the image only to scan it (cached layers make the real build in deploy-app.sh fast).
-        // exit-code 0 = report only; change to 1 to fail on fixable HIGH/CRITICAL vulnerabilities.
-        sh '''
-          docker build -t "$SCAN_IMAGE" "$APP_DIR"
-          trivy image --severity HIGH,CRITICAL --ignore-unfixed \
-            --exit-code 0 --format table "$SCAN_IMAGE"
-        '''
+        // OS packages of the base image + the app's NuGet packages (from the published deps.json)
+        sh 'bash eks/scripts/ci/trivy-scan.sh image "$IMAGE"'
       }
     }
 
-    stage('Build and deploy to EKS') {
+    stage('Deploy to EKS') {
       steps {
-        // Image tag = build number + commit, so every build is traceable in ECR and in the pods
-        sh 'bash eks/scripts/deploy-app.sh "${BUILD_NUMBER}-$(git rev-parse --short HEAD)"'
+        // Pushes the scanned image (not a rebuild) as <build>-<commit>, so every build is traceable
+        // in ECR and in the pods, then rolls it out with kubectl
+        sh 'SOURCE_IMAGE="$IMAGE" bash eks/scripts/deploy-app.sh "${BUILD_NUMBER}-$(git rev-parse --short HEAD)"'
       }
     }
   }
 
   post {
+    success {
+      echo 'All scans passed - deployed to EKS.'
+    }
+    failure {
+      echo 'NOT deployed: a scan found HIGH/CRITICAL problems or a stage failed - see the failed stage log above.'
+    }
     always {
-      sh 'docker rmi "$SCAN_IMAGE" || true'
+      sh 'docker rmi "$IMAGE" >/dev/null 2>&1 || true'
       cleanWs() // the workspace is a full copy of the repo; free the disk for docker
     }
   }

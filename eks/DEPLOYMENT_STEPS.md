@@ -45,10 +45,13 @@ deploy, test and clean up. Follow it from top to bottom.
 **Request flow:** user -> ALB (public subnet) -> pod IP (private subnet) -> S3 / RDS.
 
 **First deploy (`terraform apply`):** create the infrastructure -> SSH to the deployer -> write the settings
-and start Jenkins (`jenkins.tf`) -> upload `app/` + manifests and run `deploy-app.sh` (`deploy.tf`).
+and start Jenkins (`modules/jenkins`) -> upload `app/` + manifests and run `deploy-app.sh` (`modules/app-deploy`).
 
 **Every later deploy (`git push`):** GitHub webhook -> Jenkins job `eks-sample-app` -> `eks/Jenkinsfile` ->
-`deploy-app.sh` -> docker build + push to ECR -> helm + kubectl apply over the private endpoint -> pods roll out.
+Trivy source scan -> SonarQube analysis + gate -> docker build -> Trivy image scan -> `deploy-app.sh` -> push the
+scanned image to ECR -> helm + kubectl apply over the private endpoint -> pods roll out.
+Any HIGH/CRITICAL finding (Trivy) or HIGH/BLOCKER issue / failed quality gate (SonarQube) fails the build
+**before** the deploy stage, so nothing is deployed (section 8).
 
 **Where you run the commands:** your laptop. It only needs Terraform, the AWS CLI and an SSH client. Docker and
 kubectl run on the deployer EC2.
@@ -87,1942 +90,108 @@ source ~/.bashrc
 ```
 eks/
 ├── DEPLOYMENT_STEPS.md                 # this guide
-├── Jenkinsfile                         # pipeline Jenkins runs on every push
+├── Jenkinsfile                         # pipeline Jenkins runs on every push (scan gates + deploy)
 ├── k8s/                                # Kubernetes manifests
 │   ├── 00-namespace.yaml
 │   ├── 01-serviceaccount.yaml
 │   ├── 02-deployment.yaml
 │   ├── 03-service.yaml
 │   └── 04-ingress.yaml
-├── scripts/                            # run on your laptop (except deploy-app.sh)
-│   ├── lib.sh                          # shared helpers: terraform outputs + ssh
-│   ├── deploy-app.sh                   # runs ON the deployer EC2 (started by Jenkins and terraform)
-│   ├── ssh.sh                          # log in to the deployer
-│   └── kubectl.sh                      # run kubectl against the private cluster
-└── terraform/
+├── scripts/
+│   ├── lib.sh                          # laptop: shared helpers (terraform outputs + ssh)
+│   ├── ssh.sh                          # laptop: log in to the deployer
+│   ├── kubectl.sh                      # laptop: run kubectl against the private cluster
+│   ├── deploy-app.sh                   # deployer EC2: push image + deploy (started by Jenkins and terraform)
+│   └── ci/                             # deployer EC2: run by eks/Jenkinsfile
+│       ├── trivy-scan.sh               # Trivy gate (source + image), fails on HIGH/CRITICAL
+│       └── sonar-gate.sh               # SonarQube gate, fails on a failed gate or HIGH/BLOCKER issues
+├── terraform-static/                   # long-lived Elastic IP (apply once, never destroy)
+└── terraform/                          # root module: calls the modules below
     ├── .gitignore
-    ├── provider.tf                     # provider, naming, shared locals
+    ├── versions.tf                     # Terraform/provider versions, AWS provider + default tags
+    ├── main.tf                         # naming, shared locals, the module calls and how they connect
     ├── variables.tf
+    ├── outputs.tf                      # read by eks/scripts/*.sh
     ├── terraform.tfvars.example
-    ├── vpc.tf                          # VPC, subnets, NAT, routes
-    ├── cluster.tf                      # EKS cluster, add-ons, nodes, Pod Identity, access
-    ├── iam.tf                          # all IAM roles
-    ├── ecr.tf                          # image registry
-    ├── s3.tf                           # bucket for app uploads
-    ├── rds.tf                          # PostgreSQL for the app
-    ├── deployer.tf                     # deployer EC2, Elastic IP, SSH key pair, security group
-    ├── jenkins.tf                      # deploy settings + Jenkins config, written over SSH
-    ├── deploy.tf                       # first deploy over SSH during terraform apply
     ├── deployer-key.pem                # created by terraform apply (gitignored)
-    ├── outputs.tf
-    ├── policies/
-    │   └── lb-controller-iam-policy.json
-    ├── templates/
-    │   └── jenkins-casc.yaml.tftpl     # Jenkins admin user + pipeline job
-    └── scripts/
-        └── deployer.sh                 # deployer EC2 user data (tools + Jenkins)
+    └── modules/
+        ├── vpc/                        # VPC, public/private/database subnets, IGW, NAT, routes
+        ├── eks/                        # cluster, IAM roles, add-ons, node group, Pod Identity, console access
+        │   └── policies/lb-controller-iam-policy.json
+        ├── ecr/                        # image registry + lifecycle policy
+        ├── s3/                         # private bucket for app uploads
+        ├── rds/                        # PostgreSQL, its subnet group and security group
+        ├── deployer/                   # deployer EC2, SSH key, security group, IAM role, Elastic IP
+        │   │                           # attachment, and its access to the private EKS API
+        │   └── scripts/deployer.sh     # user data: docker, kubectl, helm, Trivy, SonarQube, Jenkins
+        ├── jenkins/                    # /etc/eks-deploy.env + Jenkins config written over SSH
+        │   └── templates/jenkins-casc.yaml.tftpl
+        └── app-deploy/                 # first deploy during apply, Ingress/ALB cleanup on destroy
 ```
 
-Create the folders:
-
-```bash
-cd ~/5monthsdevopstraining
-mkdir -p eks/terraform/policies eks/terraform/scripts eks/terraform/templates eks/k8s eks/scripts
-```
+Every module has the same layout: `main.tf` (resources), `variables.tf` (inputs), `outputs.tf`
+(what other modules need) and `versions.tf` (required providers). Some also have `iam.tf`.
 
 ---
 
-## 4. Terraform files (`eks/terraform/`)
+## 4. Terraform modules (`eks/terraform/`)
 
 A self-contained Terraform project with its own state. It doesn't read or change anything in `terraform/`.
+The files are in the repo; this section explains how they fit together instead of repeating them.
 
-#### `eks/terraform/.gitignore`
+### How the modules connect (`main.tf`)
 
-**Why:** Keeps Terraform state, the provider cache and your real tfvars out of git.
-
-Create it: `code eks/terraform/.gitignore` (or any editor), then paste:
-
-```gitignore
-.terraform/
-*.tfstate
-*.tfstate.*
-terraform.tfvars
-deployer-key.pem
 ```
+vpc ──► eks ──► rds            (RDS allows 5432 from the EKS cluster security group)
+ │       │       │
+ │       ▼       ▼
+ └────► deployer ◄── ecr, s3   (EC2 + IAM role allowed to push to ECR, use the cluster, read the DB secret)
+           │
+           ▼
+        jenkins                (writes /etc/eks-deploy.env + Jenkins config over SSH)
+           │
+           ▼
+        app_deploy             (first deploy during apply; deletes the Ingress/ALB on destroy)
+```
+
+The root module only passes values between modules. A module never reaches into another one: everything
+it needs is an input variable, and everything others need is an output.
+
+| Module | Inputs (main ones) | Outputs used by others |
+| --- | --- | --- |
+| `vpc` | `name_prefix`, `vpc_cidr`, `azs` (2), `database_az` (3rd AZ) | `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `database_subnet_ids` |
+| `s3` | `bucket_name` | `bucket`, `arn` |
+| `ecr` | `name`, `keep_images` | `repository_url`, `repository_arn` |
+| `eks` | `cluster_name`, `kubernetes_version`, private subnets, node sizes, app/LBC namespace + service account, bucket ARN | `cluster_name`, `cluster_arn`, `cluster_endpoint`, `cluster_security_group_id` |
+| `rds` | VPC, `database_subnet_ids`, `allowed_security_group_id` (the EKS cluster SG) | `address`, `port`, `db_name`, `endpoint`, `master_user_secret_arn` |
+| `deployer` | VPC, public subnet, `admin_cidrs`, cluster ARN/SG, ECR ARN, RDS secret ARN, `eip_name` | `public_ip`, `private_key`, `instance_id`, `key_file` |
+| `jenkins` | deployer `host`/`private_key`/`instance_id`, `deploy_env`, repo URL, branch, `sonar_token` | `url`, `admin_password`, `job_url`, `github_webhook_url`, `sonarqube_url` |
+| `app-deploy` | deployer `host`/`private_key`/`instance_id`, `deploy_env`, local paths of `app/`, `eks/k8s/`, `deploy-app.sh` | `image_tag` |
 
 **Key points:**
 
-- `terraform.tfvars` may hold personal values. Only the `.example` file is committed.
-
-#### `eks/terraform/provider.tf`
-
-**Why:** Pins the AWS provider, picks the AWS profile, and defines the names every other file uses.
-
-Create it: `code eks/terraform/provider.tf` (or any editor), then paste:
-
-```hcl
-# Standalone Terraform project for the private EKS cluster.
-# Creates everything it needs (VPC, EKS, ECR, S3, RDS, deployer EC2 with Jenkins) and deploys the app
-# over SSH (deploy.tf) - nothing from ../../terraform is used.
-# Runs from your laptop (aws_profile = "" uses the default AWS credentials instead of a profile).
-
-terraform {
-  required_version = ">= 1.10.0"
-
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 6.0"
-    }
-    tls = { # SSH key pair for the deployer EC2
-      source  = "hashicorp/tls"
-      version = "~> 4.0"
-    }
-    local = { # writes the private key to deployer-key.pem
-      source  = "hashicorp/local"
-      version = "~> 2.5"
-    }
-    http = { # looks up your public IP and GitHub's webhook IPs
-      source  = "hashicorp/http"
-      version = "~> 3.4"
-    }
-    random = { # Jenkins admin password
-      source  = "hashicorp/random"
-      version = "~> 3.6"
-    }
-  }
-}
-
-provider "aws" {
-  region  = var.aws_region
-  profile = var.aws_profile == "" ? null : var.aws_profile # "" = default credentials
-  default_tags {
-    tags = local.common_tags
-  }
-}
-
-data "aws_caller_identity" "current" {}
-
-data "aws_availability_zones" "available" {
-  state = "available"
-}
-
-locals {
-  name_prefix  = "${var.project}-${var.environment}-${var.aws_region}"
-  cluster_name = "${local.name_prefix}-eks-app"
-  azs          = slice(data.aws_availability_zones.available.names, 0, 2)
-
-  # Must match eks/k8s/*.yaml
-  k8s_namespace       = "sample-app"
-  k8s_service_account = "sample-app"
-
-  # Must match LBC_SA in eks/scripts/deploy-app.sh
-  lbc_namespace       = "kube-system"
-  lbc_service_account = "aws-load-balancer-controller"
-
-  # Folder in the S3 bucket (s3.tf) for files uploaded through the app
-  upload_prefix = "uploads"
-
-  common_tags = {
-    Project     = var.project
-    Environment = var.environment
-    Owner       = var.owner
-    CreatedBy   = var.created_by
-    ManagedBy   = "Terraform"
-    Stack       = "eks"
-  }
-}
-```
-
-**Key points:**
-
-- `name_prefix` = `sample-dev-ap-south-1`, so the cluster is `sample-dev-ap-south-1-eks-app`.
-- `profile = var.aws_profile == "" ? null : ...`: works with a named profile or with default credentials.
-- `azs` takes the first 2 availability zones of the region, so the setup has 2 subnets of each type.
-- `k8s_namespace` / `k8s_service_account` must match the YAML in `eks/k8s/`. Pod Identity links IAM roles to this exact namespace + service account.
-- `upload_prefix` is the S3 folder the app writes to.
-- Besides `aws`, it uses `tls` (generates the SSH key), `local` (writes `deployer-key.pem`) and `http` (looks up your public IP).
-- `default_tags` puts Project/Owner/... and `Stack = eks` on every resource.
-
-#### `eks/terraform/variables.tf`
-
-**Why:** All inputs with sensible defaults.
-
-Create it: `code eks/terraform/variables.tf` (or any editor), then paste:
-
-```hcl
-variable "aws_region" {
-  description = "AWS region"
-  type        = string
-  default     = "ap-south-1"
-}
-
-variable "aws_profile" {
-  description = "AWS CLI profile (eks/scripts/*.sh use the same one). \"\" = default credentials"
-  type        = string
-  default     = "saranya"
-}
-
-variable "project" {
-  description = "Project name (used in resource names)"
-  type        = string
-}
-
-variable "environment" {
-  description = "Environment (used in resource names)"
-  type        = string
-}
-
-variable "owner" {
-  description = "Team or person who owns these resources"
-  type        = string
-}
-
-variable "created_by" {
-  description = "Person or pipeline that created these resources"
-  type        = string
-}
-
-########## Network ##########
-
-variable "vpc_cidr" {
-  description = "CIDR of the EKS VPC (split into 2 public + 2 private /20 subnets)"
-  type        = string
-  default     = "10.20.0.0/16"
-}
-
-########## EKS ##########
-
-variable "kubernetes_version" {
-  description = "EKS Kubernetes version (keep KUBECTL_VERSION in scripts/deployer.sh within one minor version)"
-  type        = string
-  default     = "1.37"
-}
-
-variable "node_instance_type" {
-  description = "Worker node type. Free plan accounts can only launch Free Tier types: c7i-flex.large (2 vCPU, 4 GB, 29 pods) fits; t3.micro/small are too small (4/11 pods)"
-  type        = string
-  default     = "c7i-flex.large"
-}
-
-variable "node_desired_size" {
-  type    = number
-  default = 2
-}
-
-variable "node_min_size" {
-  type    = number
-  default = 1
-}
-
-variable "node_max_size" {
-  type    = number
-  default = 3
-}
-
-########## Deployer EC2 (builds the image, runs kubectl/helm inside the VPC) ##########
-
-variable "deployer_instance_type" {
-  description = "Deployer EC2 type. It runs Jenkins and builds the .NET image, so it needs 4 GB RAM (c7i-flex.large is Free Tier eligible)"
-  type        = string
-  default     = "c7i-flex.large"
-}
-
-variable "admin_cidrs" {
-  description = "CIDRs allowed to SSH into the deployer EC2 and open Jenkins (port 8080). [] = only your current public IP (looked up at plan time)"
-  type        = list(string)
-  default     = []
-}
-
-########## Jenkins (CI/CD on the deployer EC2) ##########
-
-variable "github_repo_url" {
-  description = "Git repository Jenkins builds (HTTPS clone URL; a public repo needs no credentials)"
-  type        = string
-  default     = "https://github.com/5monthsdevopstraining/5monthsdevopstraining.git"
-}
-
-variable "github_branch" {
-  description = "Branch whose pushes are deployed"
-  type        = string
-  default     = "main"
-}
-
-########## RDS ##########
-
-variable "db_instance_class" {
-  type    = string
-  default = "db.t4g.micro"
-}
-
-variable "db_engine_version" {
-  type    = string
-  default = "17"
-}
-
-########## Extra cluster admins ##########
-
-variable "console_admin_arns" {
-  description = "Extra IAM user/role ARNs that get cluster-admin (e.g. the identity you use in the AWS console, so it can show nodes and pods). The root user is not supported by EKS access entries."
-  type        = list(string)
-  default     = []
-}
-```
-
-**Key points:**
-
-- `kubernetes_version` 1.37 was the newest EKS version when this was written. Keep kubectl in `deployer.sh` within one minor version of it.
-- `node_instance_type` c7i-flex.large (2 vCPU, 4 GB, up to 29 pods). The VPC CNI gives each pod a VPC IP, so small types run out: t3.micro fits 4 pods, which the system pods alone use up. On a **Free plan** AWS account only Free Tier types launch (`aws ec2 describe-instance-types --filters Name=free-tier-eligible,Values=true`). With t3.medium the node group stays *Creating* and the Auto Scaling activity says *not eligible for Free Tier*.
-- `vpc_cidr` 10.20.0.0/16 doesn't overlap last week's 10.0.0.0/16, so both can exist at the same time.
-- `aws_profile`: the AWS CLI profile (`saranya`). `""` means "use the default credentials" (`provider.tf` turns it into `null`).
-- `deployer_instance_type` c7i-flex.large (4 GB, Free Tier eligible): the deployer runs Jenkins and builds the .NET image; a t3.small (2 GB) is too small for both.
-- `github_branch`: Jenkins deploys pushes to this branch.
-
-#### `eks/terraform/terraform.tfvars.example`
-
-**Why:** Template for your real `terraform.tfvars`.
-
-Create it: `code eks/terraform/terraform.tfvars.example` (or any editor), then paste:
-
-```hcl
-# Copy to terraform.tfvars and adjust
-aws_region  = "ap-south-1"
-aws_profile = "saranya"
-project     = "sample"
-environment = "dev"
-owner       = "saranya"
-created_by  = "saranya"
-
-vpc_cidr = "10.20.0.0/16"
-
-kubernetes_version = "1.37"
-node_instance_type = "c7i-flex.large" # Free plan accounts can only launch Free Tier types
-node_desired_size  = 2
-
-deployer_instance_type = "c7i-flex.large" # runs Jenkins + the .NET build: needs 4 GB RAM
-
-# Who may SSH into the deployer and open Jenkins. [] = only your current public IP
-# admin_cidrs = ["203.0.113.10/32"]
-admin_cidrs = []
-
-# Jenkins deploys every push to this branch
-github_repo_url = "https://github.com/5monthsdevopstraining/5monthsdevopstraining.git"
-github_branch   = "saranya-eks-jenkins"
-
-db_instance_class = "db.t4g.micro"
-
-# Optional: identities you use in the AWS console (to see nodes/pods there), e.g.
-# console_admin_arns = ["arn:aws:iam::552969575417:user/another-user"]
-console_admin_arns = []
-```
-
-**Key points:**
-
-- Run `cp terraform.tfvars.example terraform.tfvars`, then change values if needed (for example `aws_profile`).
-
-#### `eks/terraform/vpc.tf`
-
-**Why:** The network: public subnets for the ALB and NAT, private subnets for everything else.
-
-Create it: `code eks/terraform/vpc.tf` (or any editor), then paste:
-
-```hcl
-# VPC for the private EKS cluster:
-#   public subnets  (2 AZs) -> internet-facing ALB + NAT gateway + deployer EC2 (SSH jump box)
-#   private subnets (2 AZs) -> EKS API endpoint ENIs, worker nodes, pods
-# Nodes have no public IP; they reach the internet (ECR, EKS) through the NAT.
-
-resource "aws_vpc" "this" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_support   = true
-  enable_dns_hostnames = true # required for the private EKS endpoint
-
-  tags = { Name = "${local.name_prefix}-vpc-eks" }
-}
-
-resource "aws_internet_gateway" "this" {
-  vpc_id = aws_vpc.this.id
-  tags   = { Name = "${local.name_prefix}-igw-eks" }
-}
-
-resource "aws_subnet" "public" {
-  count = 2
-
-  vpc_id                  = aws_vpc.this.id
-  availability_zone       = local.azs[count.index]
-  cidr_block              = cidrsubnet(var.vpc_cidr, 4, count.index) # 10.20.0.0/20, 10.20.16.0/20
-  map_public_ip_on_launch = true
-
-  tags = {
-    Name                     = "${local.name_prefix}-subnet-eks-public${count.index + 1}"
-    Tier                     = "public"
-    "kubernetes.io/role/elb" = "1" # AWS Load Balancer Controller puts internet-facing ALBs here
-  }
-}
-
-resource "aws_subnet" "private" {
-  count = 2
-
-  vpc_id            = aws_vpc.this.id
-  availability_zone = local.azs[count.index]
-  cidr_block        = cidrsubnet(var.vpc_cidr, 4, count.index + 8) # 10.20.128.0/20, 10.20.144.0/20
-
-  tags = {
-    Name                              = "${local.name_prefix}-subnet-eks-private${count.index + 1}"
-    Tier                              = "private"
-    "kubernetes.io/role/internal-elb" = "1" # internal ALBs (not used by the sample app)
-  }
-}
-
-########## Routing ##########
-
-resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.this.id
-
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.this.id
-  }
-
-  tags = { Name = "${local.name_prefix}-rt-eks-public" }
-}
-
-resource "aws_route_table_association" "public" {
-  count = 2
-
-  subnet_id      = aws_subnet.public[count.index].id
-  route_table_id = aws_route_table.public.id
-}
-
-# One NAT gateway (cheaper for training; use one per AZ in production)
-resource "aws_eip" "nat" {
-  domain = "vpc"
-  tags   = { Name = "${local.name_prefix}-eip-eks-nat" }
-}
-
-resource "aws_nat_gateway" "this" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id
-  tags          = { Name = "${local.name_prefix}-nat-eks" }
-
-  depends_on = [aws_internet_gateway.this]
-}
-
-resource "aws_route_table" "private" {
-  vpc_id = aws_vpc.this.id
-
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.this.id
-  }
-
-  tags = { Name = "${local.name_prefix}-rt-eks-private" }
-}
-
-resource "aws_route_table_association" "private" {
-  count = 2
-
-  subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private.id
-}
-```
-
-**Key points:**
-
-- `enable_dns_hostnames` / `enable_dns_support` must be on. Otherwise the private EKS endpoint name does not resolve inside the VPC.
-- `cidrsubnet(var.vpc_cidr, 4, n)` cuts /20 subnets: public 10.20.0.0/20 and 10.20.16.0/20, private 10.20.128.0/20 and 10.20.144.0/20. That is about 4,000 IPs each, plenty for pod IPs.
-- **`kubernetes.io/role/elb = 1` on the public subnets:** the LB controller only places internet-facing ALBs in subnets with this tag.
-- `kubernetes.io/role/internal-elb = 1` on the private subnets is for internal load balancers (standard, unused here).
-- Private subnets route `0.0.0.0/0` to the NAT gateway. Nodes need it to pull images, join the cluster and reach S3 and ECR. One NAT keeps the cost down; production uses one per AZ.
-
-#### `eks/terraform/cluster.tf`
-
-**Why:** The EKS cluster, its add-ons, the worker nodes, the Pod Identity links and who may use kubectl.
-
-Create it: `code eks/terraform/cluster.tf` (or any editor), then paste:
-
-```hcl
-# Private EKS cluster: the Kubernetes API has NO public endpoint (only reachable inside the VPC),
-# and the worker nodes run in the private subnets (outbound via the NAT gateway in vpc.tf).
-
-resource "aws_eks_cluster" "this" {
-  name     = local.cluster_name
-  version  = var.kubernetes_version
-  role_arn = aws_iam_role.cluster.arn
-
-  access_config {
-    # kubectl access is granted with EKS access entries (bottom of this file), no aws-auth ConfigMap
-    authentication_mode                         = "API"
-    bootstrap_cluster_creator_admin_permissions = true
-  }
-
-  vpc_config {
-    subnet_ids              = aws_subnet.private[*].id
-    endpoint_private_access = true
-    endpoint_public_access  = false # private cluster
-  }
-
-  depends_on = [
-    aws_iam_role_policy_attachment.cluster,
-    aws_route_table_association.private,
-  ]
-}
-
-# EKS creates a "cluster security group" used by the control plane, the managed nodes and the pods.
-# Allow the deployer EC2 to reach the private API endpoint.
-resource "aws_vpc_security_group_ingress_rule" "api_from_deployer" {
-  security_group_id            = aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
-  description                  = "Kubernetes API from the EKS deployer EC2"
-  ip_protocol                  = "tcp"
-  from_port                    = 443
-  to_port                      = 443
-  referenced_security_group_id = aws_security_group.deployer.id
-}
-
-########## Add-ons ##########
-
-# Needed before nodes join: pod networking, kube-proxy and the Pod Identity agent
-resource "aws_eks_addon" "core" {
-  for_each = toset(["vpc-cni", "kube-proxy", "eks-pod-identity-agent"])
-
-  cluster_name                = aws_eks_cluster.this.name
-  addon_name                  = each.key
-  resolve_conflicts_on_create = "OVERWRITE"
-  resolve_conflicts_on_update = "OVERWRITE"
-}
-
-# CoreDNS runs as pods, so it needs nodes first
-resource "aws_eks_addon" "coredns" {
-  cluster_name                = aws_eks_cluster.this.name
-  addon_name                  = "coredns"
-  resolve_conflicts_on_create = "OVERWRITE"
-  resolve_conflicts_on_update = "OVERWRITE"
-
-  depends_on = [aws_eks_node_group.this]
-}
-
-########## Worker nodes ##########
-
-resource "aws_eks_node_group" "this" {
-  cluster_name    = aws_eks_cluster.this.name
-  node_group_name = "${local.cluster_name}-ng-default"
-  node_role_arn   = aws_iam_role.node.arn
-  subnet_ids      = aws_subnet.private[*].id
-
-  ami_type       = "AL2023_x86_64_STANDARD"
-  capacity_type  = "ON_DEMAND"
-  instance_types = [var.node_instance_type]
-  disk_size      = 20
-
-  scaling_config {
-    desired_size = var.node_desired_size
-    min_size     = var.node_min_size
-    max_size     = var.node_max_size
-  }
-
-  update_config {
-    max_unavailable = 1
-  }
-
-  lifecycle {
-    ignore_changes = [scaling_config[0].desired_size] # allow manual scaling
-  }
-
-  depends_on = [
-    aws_iam_role_policy_attachment.node,
-    aws_eks_addon.core,
-  ]
-}
-
-########## Pod Identity: Kubernetes service account -> IAM role ##########
-
-resource "aws_eks_pod_identity_association" "app" {
-  cluster_name    = aws_eks_cluster.this.name
-  namespace       = local.k8s_namespace
-  service_account = local.k8s_service_account
-  role_arn        = aws_iam_role.app_pod.arn
-}
-
-resource "aws_eks_pod_identity_association" "lb_controller" {
-  cluster_name    = aws_eks_cluster.this.name
-  namespace       = local.lbc_namespace
-  service_account = local.lbc_service_account
-  role_arn        = aws_iam_role.lb_controller.arn
-}
-
-########## Who can use kubectl ##########
-
-resource "aws_eks_access_entry" "deployer" {
-  cluster_name  = aws_eks_cluster.this.name
-  principal_arn = aws_iam_role.deployer.arn
-}
-
-resource "aws_eks_access_policy_association" "deployer" {
-  cluster_name  = aws_eks_cluster.this.name
-  principal_arn = aws_eks_access_entry.deployer.principal_arn
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-
-  access_scope {
-    type = "cluster"
-  }
-}
-
-# Optional: let the identities you use in the AWS console see Kubernetes resources (nodes, pods)
-resource "aws_eks_access_entry" "console" {
-  for_each = toset(var.console_admin_arns)
-
-  cluster_name  = aws_eks_cluster.this.name
-  principal_arn = each.value
-}
-
-resource "aws_eks_access_policy_association" "console" {
-  for_each = toset(var.console_admin_arns)
-
-  cluster_name  = aws_eks_cluster.this.name
-  principal_arn = aws_eks_access_entry.console[each.key].principal_arn
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-
-  access_scope {
-    type = "cluster"
-  }
-}
-```
-
-**Key points:**
-
-- **`endpoint_public_access = false` + `endpoint_private_access = true` is what makes the cluster private.** The API gets a DNS name that only resolves inside the VPC.
-- `authentication_mode = "API"`: kubectl permissions come from EKS access entries (bottom of the file), not the old `aws-auth` ConfigMap.
-- `bootstrap_cluster_creator_admin_permissions = true`: the IAM user who runs `terraform apply` is also a cluster admin.
-- `api_from_deployer`: EKS creates a *cluster security group* that the control plane, nodes and pods use. This rule opens port 443 on it only for the deployer.
-- Add-ons: `vpc-cni` (pod networking), `kube-proxy` (Service routing) and `eks-pod-identity-agent` (IAM for pods) are installed before nodes join. `coredns` (DNS) runs as pods, so it waits for the node group.
-- Node group: managed by AWS (patching, draining). `ignore_changes` on `desired_size` lets you scale by hand without Terraform undoing it.
-- `aws_eks_pod_identity_association` means "pods using service account X in namespace Y get IAM role Z". There is one for the app and one for the Load Balancer Controller.
-- `aws_eks_access_entry` + `AmazonEKSClusterAdminPolicy` let the deployer EC2's role run any kubectl or helm command.
-
-#### `eks/terraform/iam.tf`
-
-**Why:** Every IAM role the setup needs, each with only the permissions it uses.
-
-Create it: `code eks/terraform/iam.tf` (or any editor), then paste:
-
-```hcl
-########## EKS control plane ##########
-
-resource "aws_iam_role" "cluster" {
-  name = "${local.cluster_name}-role-cluster"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "eks.amazonaws.com" }
-      Action    = ["sts:AssumeRole", "sts:TagSession"]
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "cluster" {
-  role       = aws_iam_role.cluster.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
-}
-
-########## Worker nodes ##########
-
-resource "aws_iam_role" "node" {
-  name = "${local.cluster_name}-role-node"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "ec2.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "node" {
-  for_each = toset([
-    "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
-    "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy",
-    "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly", # pull the app image from ECR
-  ])
-
-  role       = aws_iam_role.node.name
-  policy_arn = each.value
-}
-
-########## Pod Identity roles ##########
-
-locals {
-  pod_identity_trust = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "pods.eks.amazonaws.com" }
-      Action    = ["sts:AssumeRole", "sts:TagSession"]
-    }]
-  })
-}
-
-# App pods: upload files to the S3 bucket (s3.tf), uploads/ folder only
-resource "aws_iam_role" "app_pod" {
-  name               = "${local.cluster_name}-role-app-pod"
-  assume_role_policy = local.pod_identity_trust
-}
-
-resource "aws_iam_role_policy" "app_pod" {
-  name = "app-s3-upload"
-  role = aws_iam_role.app_pod.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid      = "UploadToBucket"
-      Effect   = "Allow"
-      Action   = ["s3:PutObject"]
-      Resource = "${aws_s3_bucket.this.arn}/${local.upload_prefix}/*"
-    }]
-  })
-}
-
-# AWS Load Balancer Controller (creates the ALB for k8s/04-ingress.yaml)
-resource "aws_iam_role" "lb_controller" {
-  name               = "${local.cluster_name}-role-lbc"
-  assume_role_policy = local.pod_identity_trust
-}
-
-# Official policy: kubernetes-sigs/aws-load-balancer-controller v3.6.2 docs/install/iam_policy.json
-resource "aws_iam_role_policy" "lb_controller" {
-  name   = "aws-load-balancer-controller"
-  role   = aws_iam_role.lb_controller.id
-  policy = file("${path.module}/policies/lb-controller-iam-policy.json")
-}
-
-########## Deployer EC2 (docker build/push + kubectl/helm, driven over SSH by terraform/deploy.tf) ##########
-
-resource "aws_iam_role" "deployer" {
-  name = "${local.cluster_name}-role-deployer"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "ec2.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy" "deployer" {
-  name = "eks-deploy"
-  role = aws_iam_role.deployer.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "EcrLogin"
-        Effect   = "Allow"
-        Action   = ["ecr:GetAuthorizationToken"]
-        Resource = "*"
-      },
-      {
-        Sid    = "EcrPushPull"
-        Effect = "Allow"
-        Action = [
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:BatchGetImage",
-          "ecr:CompleteLayerUpload",
-          "ecr:GetDownloadUrlForLayer",
-          "ecr:InitiateLayerUpload",
-          "ecr:PutImage",
-          "ecr:UploadLayerPart",
-        ]
-        Resource = aws_ecr_repository.app.arn
-      },
-      {
-        Sid      = "Kubeconfig"
-        Effect   = "Allow"
-        Action   = ["eks:DescribeCluster"]
-        Resource = aws_eks_cluster.this.arn
-      },
-      {
-        Sid      = "ReadDbPassword" # deploy-app.sh builds the app's RDS connection string
-        Effect   = "Allow"
-        Action   = ["secretsmanager:GetSecretValue"]
-        Resource = aws_db_instance.app.master_user_secret[0].secret_arn
-      },
-    ]
-  })
-}
-
-resource "aws_iam_instance_profile" "deployer" {
-  name = "${local.cluster_name}-profile-deployer"
-  role = aws_iam_role.deployer.name
-}
-```
-
-**Key points:**
-
-- **Cluster role:** lets the EKS service manage AWS resources for the control plane.
-- **Node role:** `AmazonEKSWorkerNodePolicy` (join the cluster), `AmazonEKS_CNI_Policy` (give pods VPC IPs), `AmazonEC2ContainerRegistryReadOnly` (pull from ECR).
-- **Pod Identity trust** (`pods.eks.amazonaws.com`): used by both pod roles. Pod Identity requires `sts:TagSession`.
-- **App pod role:** only `s3:PutObject` under `uploads/` in the bucket.
-- **LB controller role:** the official policy file (next section). It lets the controller create ALBs, target groups and security groups.
-- **Deployer role:** ECR login and push (only to this repo), `eks:DescribeCluster` (for `update-kubeconfig`) and `secretsmanager:GetSecretValue` on the RDS password secret. No SSM policy: you reach the instance with SSH.
-
-#### `eks/terraform/policies/lb-controller-iam-policy.json`
-
-**Why:** the official IAM policy for the AWS Load Balancer Controller, used by `iam.tf`. It is about
-250 lines and the controller project maintains it, so download it instead of typing it. Its version
-must match the Helm chart version in `deploy-app.sh` (3.6.2).
+- **Ordering without hard-coded `depends_on`:** the `vpc` subnet outputs wait for their route tables, and the
+  `deployer` `public_ip` output waits for the Elastic IP attachment and the SSH rule. Anything that uses those
+  outputs (the cluster, the EC2, the SSH provisioners) automatically waits too.
+- **`app_deploy` has `depends_on` on every other module.** On apply, the first deploy starts only when the whole
+  platform exists. On destroy the order is reversed: the Ingress (and so the ALB that Kubernetes created) is
+  deleted while the cluster, NAT and LB controller role still exist. Otherwise the VPC can't be deleted.
+- **The deployer grants itself cluster access** (`modules/deployer/main.tf`): port 443 on the EKS cluster security
+  group plus an EKS access entry for its IAM role. The `eks` module doesn't need to know the deployer exists.
+- **`deploy_env`** (the settings in `/etc/eks-deploy.env`) is built in `main.tf` from the module outputs and given
+  to both `jenkins` (writes the file) and `app-deploy` (redeploys when it changes).
+- **The RDS database subnet** is in the 3rd available AZ of the region (`ap-south-1c` in Mumbai) instead of a
+  hard-coded name, so the code also works in other regions.
+- **Elastic IP:** `eks/terraform-static` owns it (never destroyed). The `deployer` module only looks it up by
+  its Name tag and attaches it, so the Jenkins URL and the GitHub webhook survive `terraform destroy`.
+
+To check the wiring without creating anything:
 
 ```bash
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "iam:CreateServiceLinkedRole"
-            ],
-            "Resource": "*",
-            "Condition": {
-                "StringEquals": {
-                    "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:DescribeAccountAttributes",
-                "ec2:DescribeAddresses",
-                "ec2:DescribeAvailabilityZones",
-                "ec2:DescribeInternetGateways",
-                "ec2:DescribeVpcs",
-                "ec2:DescribeVpcPeeringConnections",
-                "ec2:DescribeSubnets",
-                "ec2:DescribeSecurityGroups",
-                "ec2:DescribeInstances",
-                "ec2:DescribeNetworkInterfaces",
-                "ec2:DescribeTags",
-                "ec2:GetCoipPoolUsage",
-                "ec2:DescribeCoipPools",
-                "ec2:GetSecurityGroupsForVpc",
-                "ec2:DescribeIpamPools",
-                "ec2:DescribeRouteTables",
-                "elasticloadbalancing:DescribeLoadBalancers",
-                "elasticloadbalancing:DescribeLoadBalancerAttributes",
-                "elasticloadbalancing:DescribeListeners",
-                "elasticloadbalancing:DescribeListenerCertificates",
-                "elasticloadbalancing:DescribeSSLPolicies",
-                "elasticloadbalancing:DescribeRules",
-                "elasticloadbalancing:DescribeTargetGroups",
-                "elasticloadbalancing:DescribeTargetGroupAttributes",
-                "elasticloadbalancing:DescribeTargetHealth",
-                "elasticloadbalancing:DescribeTags",
-                "elasticloadbalancing:DescribeTrustStores",
-                "elasticloadbalancing:DescribeListenerAttributes",
-                "elasticloadbalancing:DescribeCapacityReservation"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "cognito-idp:DescribeUserPoolClient",
-                "acm:ListCertificates",
-                "acm:DescribeCertificate",
-                "iam:ListServerCertificates",
-                "iam:GetServerCertificate",
-                "waf-regional:GetWebACL",
-                "waf-regional:GetWebACLForResource",
-                "waf-regional:AssociateWebACL",
-                "waf-regional:DisassociateWebACL",
-                "wafv2:GetWebACL",
-                "wafv2:GetWebACLForResource",
-                "wafv2:AssociateWebACL",
-                "wafv2:DisassociateWebACL",
-                "shield:GetSubscriptionState",
-                "shield:DescribeProtection",
-                "shield:CreateProtection",
-                "shield:DeleteProtection"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:AuthorizeSecurityGroupIngress",
-                "ec2:RevokeSecurityGroupIngress"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:CreateSecurityGroup"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:CreateTags"
-            ],
-            "Resource": "arn:aws:ec2:*:*:security-group/*",
-            "Condition": {
-                "StringEquals": {
-                    "ec2:CreateAction": "CreateSecurityGroup"
-                },
-                "Null": {
-                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:CreateTags",
-                "ec2:DeleteTags"
-            ],
-            "Resource": "arn:aws:ec2:*:*:security-group/*",
-            "Condition": {
-                "Null": {
-                    "aws:RequestTag/elbv2.k8s.aws/cluster": "true",
-                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "ec2:AuthorizeSecurityGroupIngress",
-                "ec2:RevokeSecurityGroupIngress",
-                "ec2:DeleteSecurityGroup"
-            ],
-            "Resource": "*",
-            "Condition": {
-                "Null": {
-                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:CreateLoadBalancer",
-                "elasticloadbalancing:CreateTargetGroup"
-            ],
-            "Resource": "*",
-            "Condition": {
-                "Null": {
-                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:CreateListener",
-                "elasticloadbalancing:DeleteListener",
-                "elasticloadbalancing:CreateRule",
-                "elasticloadbalancing:DeleteRule"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:AddTags",
-                "elasticloadbalancing:RemoveTags"
-            ],
-            "Resource": [
-                "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*",
-                "arn:aws:elasticloadbalancing:*:*:loadbalancer/net/*/*",
-                "arn:aws:elasticloadbalancing:*:*:loadbalancer/app/*/*"
-            ],
-            "Condition": {
-                "Null": {
-                    "aws:RequestTag/elbv2.k8s.aws/cluster": "true",
-                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:AddTags",
-                "elasticloadbalancing:RemoveTags"
-            ],
-            "Resource": [
-                "arn:aws:elasticloadbalancing:*:*:listener/net/*/*/*",
-                "arn:aws:elasticloadbalancing:*:*:listener/app/*/*/*",
-                "arn:aws:elasticloadbalancing:*:*:listener-rule/net/*/*/*",
-                "arn:aws:elasticloadbalancing:*:*:listener-rule/app/*/*/*"
-            ]
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:ModifyLoadBalancerAttributes",
-                "elasticloadbalancing:SetIpAddressType",
-                "elasticloadbalancing:SetSecurityGroups",
-                "elasticloadbalancing:SetSubnets",
-                "elasticloadbalancing:DeleteLoadBalancer",
-                "elasticloadbalancing:ModifyTargetGroup",
-                "elasticloadbalancing:ModifyTargetGroupAttributes",
-                "elasticloadbalancing:DeleteTargetGroup",
-                "elasticloadbalancing:ModifyListenerAttributes",
-                "elasticloadbalancing:ModifyCapacityReservation",
-                "elasticloadbalancing:ModifyIpPools"
-            ],
-            "Resource": "*",
-            "Condition": {
-                "Null": {
-                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:AddTags"
-            ],
-            "Resource": [
-                "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*",
-                "arn:aws:elasticloadbalancing:*:*:loadbalancer/net/*/*",
-                "arn:aws:elasticloadbalancing:*:*:loadbalancer/app/*/*"
-            ],
-            "Condition": {
-                "StringEquals": {
-                    "elasticloadbalancing:CreateAction": [
-                        "CreateTargetGroup",
-                        "CreateLoadBalancer"
-                    ]
-                },
-                "Null": {
-                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
-                }
-            }
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:RegisterTargets",
-                "elasticloadbalancing:DeregisterTargets"
-            ],
-            "Resource": "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "elasticloadbalancing:SetWebAcl",
-                "elasticloadbalancing:ModifyListener",
-                "elasticloadbalancing:AddListenerCertificates",
-                "elasticloadbalancing:RemoveListenerCertificates",
-                "elasticloadbalancing:ModifyRule",
-                "elasticloadbalancing:SetRulePriorities"
-            ],
-            "Resource": "*"
-        }
-    ]
-}
+cd ~/5monthsdevopstraining/eks/terraform
+terraform init && terraform validate
+terraform plan        # Plan: 71 to add (with one admin CIDR; one SG rule per extra CIDR/GitHub hook range)
 ```
-
-**Key points:**
-
-- It holds 16 statements: EC2 describe calls, security group create/tag, ELB create/modify/delete, and read access to WAF, Shield and ACM.
-- When you upgrade the controller, download the policy from the matching tag and update `LBC_CHART_VERSION` in `deploy-app.sh`.
-
-#### `eks/terraform/ecr.tf`
-
-**Why:** Private Docker registry for the app image.
-
-Create it: `code eks/terraform/ecr.tf` (or any editor), then paste:
-
-```hcl
-resource "aws_ecr_repository" "app" {
-  name                 = "${local.name_prefix}-ecr-app"
-  image_tag_mutability = "MUTABLE"
-  force_delete         = true # training: destroy even if images exist
-
-  image_scanning_configuration {
-    scan_on_push = true
-  }
-}
-
-resource "aws_ecr_lifecycle_policy" "app" {
-  repository = aws_ecr_repository.app.name
-
-  policy = jsonencode({
-    rules = [{
-      rulePriority = 1
-      description  = "Keep the last 10 images"
-      selection = {
-        tagStatus   = "any"
-        countType   = "imageCountMoreThan"
-        countNumber = 10
-      }
-      action = { type = "expire" }
-    }]
-  })
-}
-```
-
-**Key points:**
-
-- `scan_on_push`: ECR scans each image for known vulnerabilities.
-- `force_delete`: `terraform destroy` works even if images remain (training setup).
-- The lifecycle policy keeps only the last 10 images, so storage doesn't keep growing.
-
-#### `eks/terraform/s3.tf`
-
-**Why:** A private, encrypted bucket for the app's uploads and for handing the manifests to the deployer.
-
-Create it: `code eks/terraform/s3.tf` (or any editor), then paste:
-
-```hcl
-# Private bucket for files uploaded through the app (/api/files/upload), under uploads/, written by the app pods
-# (Pod Identity role in iam.tf)
-
-resource "aws_s3_bucket" "this" {
-  bucket        = "${local.name_prefix}-s3-eks-${data.aws_caller_identity.current.account_id}"
-  force_destroy = true # training: destroy even if it has files
-}
-
-resource "aws_s3_bucket_public_access_block" "this" {
-  bucket = aws_s3_bucket.this.id
-
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_ownership_controls" "this" {
-  bucket = aws_s3_bucket.this.id
-  rule {
-    object_ownership = "BucketOwnerEnforced"
-  }
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
-  bucket = aws_s3_bucket.this.id
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
-  }
-}
-```
-
-**Key points:**
-
-- The bucket name ends with the account ID, because S3 names are global.
-- The public access block and `BucketOwnerEnforced` mean nothing in it can be made public.
-- `force_destroy`: `terraform destroy` empties the bucket first.
-
-#### `eks/terraform/deployer.tf`
-
-**Why:** The EC2 that runs kubectl and helm. It sits inside the VPC, so it can reach the private EKS API.
-
-Create it: `code eks/terraform/deployer.tf` (or any editor), then paste:
-
-```hcl
-# EC2 in a PUBLIC subnet with docker, kubectl, helm and Jenkins. It builds the app image and deploys it.
-# The cluster API is private, so kubectl must run inside the VPC - this EC2 is the jump box for it.
-# Access is plain SSH: Terraform generates the key pair (saved to eks/terraform/deployer-key.pem).
-# Port 22 and Jenkins (8080) are open only to admin_cidrs (default: your current public IP);
-# 8080 is also open to GitHub's webhook IPs, so a push can trigger Jenkins.
-#   ssh -i eks/terraform/deployer-key.pem ec2-user@<deployer_public_ip>   (see output "ssh_command")
-
-data "aws_ami" "al2023" {
-  most_recent = true
-  owners      = ["amazon"]
-
-  filter {
-    name   = "name"
-    values = ["al2023-ami-2023.*-kernel-*-x86_64"]
-  }
-}
-
-########## SSH key pair (generated by Terraform) ##########
-
-resource "tls_private_key" "deployer" {
-  algorithm = "ED25519"
-}
-
-resource "aws_key_pair" "deployer" {
-  key_name   = "${local.name_prefix}-key-eks-deployer"
-  public_key = tls_private_key.deployer.public_key_openssh
-}
-
-# Private key on your laptop for "ssh -i" (gitignored). It is also stored in the Terraform state.
-resource "local_sensitive_file" "deployer_key" {
-  filename        = "${path.module}/deployer-key.pem"
-  content         = tls_private_key.deployer.private_key_openssh
-  file_permission = "0600"
-}
-
-########## Security group ##########
-
-# Your current public IP, used when admin_cidrs is empty
-data "http" "my_ip" {
-  count = length(var.admin_cidrs) == 0 ? 1 : 0
-  url   = "https://checkip.amazonaws.com"
-}
-
-# IP ranges GitHub sends webhooks from
-data "http" "github_meta" {
-  url             = "https://api.github.com/meta"
-  request_headers = { Accept = "application/json" }
-}
-
-locals {
-  admin_cidrs       = length(var.admin_cidrs) > 0 ? var.admin_cidrs : ["${chomp(data.http.my_ip[0].response_body)}/32"]
-  github_hook_cidrs = [for c in jsondecode(data.http.github_meta.response_body).hooks : c if !strcontains(c, ":")] # IPv4 only
-}
-
-resource "aws_security_group" "deployer" {
-  name_prefix = "${local.name_prefix}-sg-eks-deployer-" # unique name, so create_before_destroy works
-  description = "EKS deployer EC2 - SSH and Jenkins from allowed IPs, all outbound"
-  vpc_id      = aws_vpc.this.id
-
-  tags = { Name = "${local.name_prefix}-sg-eks-deployer" }
-
-  # The EKS API rule (cluster.tf) references this group: create the new one first, so the
-  # old one is only deleted after nothing points at it any more
-  lifecycle {
-    create_before_destroy = true
-  }
-}
-
-resource "aws_vpc_security_group_ingress_rule" "deployer_ssh" {
-  for_each = toset(local.admin_cidrs)
-
-  security_group_id = aws_security_group.deployer.id
-  description       = "SSH"
-  ip_protocol       = "tcp"
-  from_port         = 22
-  to_port           = 22
-  cidr_ipv4         = each.value
-}
-
-resource "aws_vpc_security_group_ingress_rule" "jenkins_admin" {
-  for_each = toset(local.admin_cidrs)
-
-  security_group_id = aws_security_group.deployer.id
-  description       = "Jenkins UI"
-  ip_protocol       = "tcp"
-  from_port         = 8080
-  to_port           = 8080
-  cidr_ipv4         = each.value
-}
-
-resource "aws_vpc_security_group_ingress_rule" "jenkins_github" {
-  for_each = toset(local.github_hook_cidrs)
-
-  security_group_id = aws_security_group.deployer.id
-  description       = "GitHub webhooks to Jenkins"
-  ip_protocol       = "tcp"
-  from_port         = 8080
-  to_port           = 8080
-  cidr_ipv4         = each.value
-}
-
-resource "aws_vpc_security_group_egress_rule" "deployer_all" {
-  security_group_id = aws_security_group.deployer.id
-  description       = "EKS API, S3, ECR, RDS secret, GitHub, Docker/Helm/kubectl/Jenkins downloads"
-  ip_protocol       = "-1"
-  cidr_ipv4         = "0.0.0.0/0"
-}
-
-########## Instance ##########
-
-resource "aws_instance" "deployer" {
-  ami                         = data.aws_ami.al2023.id
-  instance_type               = var.deployer_instance_type
-  subnet_id                   = aws_subnet.public[0].id
-  associate_public_ip_address = true
-  key_name                    = aws_key_pair.deployer.key_name
-  vpc_security_group_ids      = [aws_security_group.deployer.id]
-  iam_instance_profile        = aws_iam_instance_profile.deployer.name
-
-  user_data                   = file("${path.module}/scripts/deployer.sh")
-  user_data_replace_on_change = true
-
-  metadata_options {
-    http_tokens = "required" # IMDSv2 only
-  }
-
-  root_block_device {
-    volume_size = 30 # docker build cache for the .NET SDK image
-    volume_type = "gp3"
-    encrypted   = true
-  }
-
-  tags = { Name = "${local.name_prefix}-ec2-eks-deployer" }
-
-  lifecycle {
-    ignore_changes = [ami] # don't replace the instance every time a new AL2023 AMI is released
-  }
-
-  depends_on = [aws_route_table_association.public]
-}
-
-# Fixed public IP: the Jenkins URL, the GitHub webhook and the SSH address survive stop/start
-resource "aws_eip" "deployer" {
-  instance = aws_instance.deployer.id
-  domain   = "vpc"
-  tags     = { Name = "${local.name_prefix}-eip-eks-deployer" }
-}
-```
-
-**Key points:**
-
-- The AMI is the latest Amazon Linux 2023 (`aws_ami` lookup, owner `amazon`). AL2023 already includes AWS CLI v2.
-- **SSH key:** `tls_private_key` creates an ED25519 key, `aws_key_pair` registers the public half, and `local_sensitive_file` writes the private half to `eks/terraform/deployer-key.pem` (mode 0600, gitignored). The private key is also in the Terraform state, so keep the state private.
-- **SSH access:** the instance is in a public subnet with a public IP. Port 22 and Jenkins (8080) are open only to `admin_cidrs`; when that is empty (the default), `data.http.my_ip` looks up your current public IP. If your IP changes, run `terraform apply` again to update the rules. Port 8080 is also open to GitHub's webhook ranges (`data.http.github_meta`, from `api.github.com/meta`).
-- **Elastic IP:** the Jenkins URL, the webhook URL and the SSH address stay the same when the instance is stopped and started.
-- The security group uses `create_before_destroy`, because the EKS API rule in `cluster.tf` points at it: the new group is created first, and the old one is deleted only when nothing references it.
-- Log in: `./eks/scripts/ssh.sh`, or the command from `terraform output ssh_command`.
-- `http_tokens = "required"` enforces IMDSv2. The disk is encrypted.
-- `ignore_changes = [ami]` stops the instance being replaced every time AWS publishes a new AMI.
-- 30 GB disk for the docker build cache of the .NET SDK image.
-- `depends_on` the public route: user data downloads docker, kubectl and helm through the internet gateway.
-
-#### `eks/terraform/scripts/deployer.sh`
-
-**Why:** User data for the deployer EC2: installs docker, kubectl, helm and jq on first boot.
-
-Create it: `code eks/terraform/scripts/deployer.sh` (or any editor), then paste:
-
-```bash
-#!/bin/bash
-# User data for the EKS deployer EC2 (Amazon Linux 2023: AWS CLI v2 is preinstalled).
-# Installs docker, kubectl, helm, jq, git and Jenkins (with its plugins).
-# Jenkins is only enabled here, not started: eks/terraform/jenkins.tf writes its config
-# (admin user, pipeline job) over SSH and then starts it.
-# eks/terraform/jenkins.tf and deploy.tf wait (over SSH) for /var/lib/eks-deployer-ready.
-set -euxo pipefail
-exec > >(tee /var/log/user-data.log) 2>&1
-
-KUBECTL_VERSION=v1.37.1 # keep within one minor version of the cluster (kubernetes_version)
-HELM_VERSION=v3.21.1
-PLUGIN_MANAGER_VERSION=2.16.0 # github.com/jenkinsci/plugin-installation-manager-tool
-
-curl -fsSL -o /etc/yum.repos.d/jenkins.repo https://pkg.jenkins.io/rpm-stable/jenkins.repo
-until dnf install -y docker jq tar gzip git fontconfig java-21-amazon-corretto-headless jenkins; do
-  echo "dnf failed, retrying in 10s"; sleep 10
-done
-systemctl enable --now docker
-usermod -aG docker ec2-user # "docker" without sudo after you SSH in
-usermod -aG docker jenkins  # Jenkins builds the image
-
-# 2 GB swap: headroom for the .NET build next to Jenkins
-if [ ! -f /swapfile ]; then
-  dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
-  chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-  echo "/swapfile swap swap defaults 0 0" >> /etc/fstab
-fi
-
-until curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"; do
-  echo "kubectl download failed, retrying in 10s"; sleep 10
-done
-chmod +x /usr/local/bin/kubectl
-
-until curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz; do
-  echo "helm download failed, retrying in 10s"; sleep 10
-done
-tar xzf /tmp/helm.tgz -C /tmp && mv /tmp/linux-amd64/helm /usr/local/bin/helm && rm -rf /tmp/helm.tgz /tmp/linux-amd64
-
-# deploy-app.sh is run by Terraform (as root) and by Jenkins: this lock makes them take turns
-install -m 0666 /dev/null /var/lib/eks-deploy.lock
-
-########## Jenkins ##########
-
-until curl -fsSL -o /opt/jenkins-plugin-manager.jar \
-  "https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/${PLUGIN_MANAGER_VERSION}/jenkins-plugin-manager-${PLUGIN_MANAGER_VERSION}.jar"; do
-  echo "plugin manager download failed, retrying in 10s"; sleep 10
-done
-
-# configuration-as-code: config from casc.yaml | job-dsl: creates the pipeline job
-# workflow-aggregator: pipelines | git + github: checkout and the push webhook
-until java -jar /opt/jenkins-plugin-manager.jar \
-  --war /usr/share/java/jenkins.war \
-  --plugin-download-directory /var/lib/jenkins/plugins \
-  --plugins configuration-as-code job-dsl workflow-aggregator git github timestamper ws-cleanup; do
-  echo "plugin download failed, retrying in 10s"; sleep 10
-done
-chown -R jenkins:jenkins /var/lib/jenkins
-
-# No setup wizard; read the config written by Terraform; keep the heap small next to the docker build
-mkdir -p /etc/systemd/system/jenkins.service.d
-cat > /etc/systemd/system/jenkins.service.d/override.conf <<'EOF'
-[Service]
-Environment="JAVA_OPTS=-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false -Xmx1g"
-Environment="CASC_JENKINS_CONFIG=/var/lib/jenkins/casc.yaml"
-EOF
-systemctl daemon-reload
-systemctl enable jenkins
-
-touch /var/lib/eks-deployer-ready
-echo "EKS deployer ready"
-```
-
-**Key points:**
-
-- Jenkins comes from the official RPM repo with Java 21 (Corretto). Its plugins are downloaded with the Jenkins plugin manager. It is only enabled here; `jenkins.tf` starts it after writing its config, so it never runs unsecured.
-- `jenkins` and `ec2-user` join the `docker` group.
-- `/var/lib/eks-deploy.lock` lets `deploy-app.sh` runs from Terraform and Jenkins take turns.
-- 2 GB swap: headroom for the .NET SDK build next to Jenkins.
-- `until ...; do sleep 10; done` loops retry while the NAT route or the package mirrors are not ready yet.
-- `ec2-user` joins the `docker` group, so `docker` works without `sudo` after you SSH in.
-- `/var/lib/eks-deployer-ready` is written last. `deploy.tf` waits for it over SSH, so the deploy never runs on a half-installed box.
-- Logs: `sudo cat /var/log/user-data.log` after `./eks/scripts/ssh.sh`.
-
-#### `eks/terraform/outputs.tf`
-
-**Why:** Values printed after `terraform apply`. The scripts read them with `terraform output -raw`, so nothing is hard-coded.
-
-Create it: `code eks/terraform/outputs.tf` (or any editor), then paste:
-
-```hcl
-# eks/scripts/*.sh read these with "terraform output -raw <name>"
-
-output "aws_region" {
-  value = var.aws_region
-}
-
-output "aws_profile" {
-  value = var.aws_profile
-}
-
-output "cluster_name" {
-  value = aws_eks_cluster.this.name
-}
-
-output "cluster_endpoint" {
-  description = "Private API endpoint - only reachable from inside the VPC"
-  value       = aws_eks_cluster.this.endpoint
-}
-
-output "vpc_id" {
-  value = aws_vpc.this.id
-}
-
-output "ecr_repository_url" {
-  value = aws_ecr_repository.app.repository_url
-}
-
-output "s3_bucket" {
-  value = aws_s3_bucket.this.bucket
-}
-
-output "s3_upload_prefix" {
-  value = local.upload_prefix
-}
-
-output "deployer_instance_id" {
-  value = aws_instance.deployer.id
-}
-
-output "deployer_public_ip" {
-  description = "SSH target for eks/scripts/ssh.sh and kubectl.sh (Elastic IP)"
-  value       = aws_eip.deployer.public_ip
-}
-
-output "deployer_key_file" {
-  value = abspath(local_sensitive_file.deployer_key.filename)
-}
-
-output "ssh_command" {
-  value = "ssh -i ${abspath(local_sensitive_file.deployer_key.filename)} ec2-user@${aws_eip.deployer.public_ip}"
-}
-
-output "image_tag" {
-  description = "Tag of the image deployed by the last terraform apply (Jenkins builds use <build>-<commit>)"
-  value       = local.image_tag
-}
-
-########## Jenkins ##########
-
-output "jenkins_url" {
-  value = local.jenkins_url
-}
-
-output "jenkins_admin_user" {
-  value = "admin"
-}
-
-output "jenkins_admin_password" {
-  value     = random_password.jenkins_admin.result
-  sensitive = true # terraform output -raw jenkins_admin_password
-}
-
-output "jenkins_job_url" {
-  value = "${local.jenkins_url}job/${local.jenkins_job}/"
-}
-
-output "github_webhook_url" {
-  description = "GitHub repo -> Settings -> Webhooks -> Add webhook: this Payload URL, content type application/json, just the push event"
-  value       = "${local.jenkins_url}github-webhook/"
-}
-
-########## RDS ##########
-
-output "rds_endpoint" {
-  value = aws_db_instance.app.endpoint
-}
-
-output "rds_secret_arn" {
-  description = "Secrets Manager secret with the RDS master username/password"
-  value       = aws_db_instance.app.master_user_secret[0].secret_arn
-}
-```
-
-#### `eks/terraform/rds.tf`
-
-**Why:** PostgreSQL for the app's `GET /api/database/connection` endpoint.
-
-Create it: `code eks/terraform/rds.tf` (or any editor), then paste:
-
-```hcl
-# PostgreSQL for the app (GET /api/database/connection), in the private subnets.
-# RDS generates the master password and keeps it in Secrets Manager (never in the Terraform state).
-# eks/scripts/deploy-app.sh reads it at deploy time and stores the connection string in the
-# Kubernetes Secret "sample-app-db", which the pods get as ConnectionStrings__Rds.
-
-resource "aws_db_subnet_group" "app" {
-  name       = "${local.name_prefix}-dbsubnet-eks-app"
-  subnet_ids = aws_subnet.private[*].id # 2 AZs
-}
-
-resource "aws_security_group" "rds" {
-  name_prefix = "${local.name_prefix}-sg-eks-rds-"
-  description = "PostgreSQL from the EKS nodes/pods only"
-  vpc_id      = aws_vpc.this.id
-
-  tags = { Name = "${local.name_prefix}-sg-eks-rds" }
-
-  lifecycle {
-    create_before_destroy = true
-  }
-}
-
-# Managed nodes (and so the pods, with the VPC CNI) use the EKS cluster security group
-resource "aws_vpc_security_group_ingress_rule" "rds_from_pods" {
-  security_group_id            = aws_security_group.rds.id
-  description                  = "PostgreSQL from EKS nodes and pods"
-  ip_protocol                  = "tcp"
-  from_port                    = 5432
-  to_port                      = 5432
-  referenced_security_group_id = aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
-}
-
-resource "aws_db_instance" "app" {
-  identifier     = "${local.name_prefix}-rds-eks-app"
-  engine         = "postgres"
-  engine_version = var.db_engine_version
-  instance_class = var.db_instance_class
-
-  allocated_storage = 20
-  storage_type      = "gp3"
-  storage_encrypted = true
-
-  db_name                     = "appdb"
-  username                    = "appadmin"
-  manage_master_user_password = true # password lives in Secrets Manager
-
-  db_subnet_group_name   = aws_db_subnet_group.app.name
-  vpc_security_group_ids = [aws_security_group.rds.id]
-  publicly_accessible    = false
-
-  backup_retention_period = 0    # training: no backups
-  skip_final_snapshot     = true # training: destroy without a snapshot
-  apply_immediately       = true
-}
-```
-
-**Key points:**
-
-- Private subnets only, `publicly_accessible = false`. Port 5432 is open only to the EKS cluster security group, which the managed nodes and (with the VPC CNI) the pods use.
-- `manage_master_user_password = true`: RDS creates the password and keeps it in Secrets Manager, so it never appears in the Terraform state. `deploy-app.sh` reads it with the deployer's IAM role and puts the connection string into the Kubernetes Secret `sample-app-db`.
-- PostgreSQL 17 forces SSL, so the connection string uses `SSL Mode=Require`.
-- No backups and no final snapshot: this is a training setup, so `terraform destroy` removes the database for good.
-
-#### `eks/terraform/jenkins.tf`
-
-**Why:** Sets up Jenkins on the deployer EC2 over SSH: the deploy settings file, the admin user and the pipeline job, then starts Jenkins.
-
-Create it: `code eks/terraform/jenkins.tf` (or any editor), then paste:
-
-```hcl
-# Jenkins on the deployer EC2 (installed by scripts/deployer.sh). Terraform configures it over SSH:
-#   /etc/eks-deploy.env       -> cluster, ECR, S3 and RDS settings read by eks/scripts/deploy-app.sh
-#   /var/lib/jenkins/casc.yaml -> admin user + the pipeline job (templates/jenkins-casc.yaml.tftpl)
-# The job runs eks/Jenkinsfile on every push to var.github_branch (GitHub webhook, or polling every 2 min).
-#   UI:      terraform output jenkins_url   (user admin, password: terraform output -raw jenkins_admin_password)
-#   Webhook: terraform output github_webhook_url
-
-resource "random_password" "jenkins_admin" {
-  length  = 20
-  special = false
-}
-
-locals {
-  jenkins_url = "http://${aws_eip.deployer.public_ip}:8080/"
-  jenkins_job = "eks-sample-app"
-
-  # Settings for eks/scripts/deploy-app.sh (no secrets: the DB password is read from Secrets Manager)
-  deploy_env = <<-EOT
-    AWS_REGION=${var.aws_region}
-    CLUSTER=${aws_eks_cluster.this.name}
-    VPC_ID=${aws_vpc.this.id}
-    BUCKET=${aws_s3_bucket.this.bucket}
-    UPLOAD_PREFIX=${local.upload_prefix}
-    ECR_REPO=${aws_ecr_repository.app.repository_url}
-    RDS_HOST=${aws_db_instance.app.address}
-    RDS_PORT=${aws_db_instance.app.port}
-    RDS_DATABASE=${aws_db_instance.app.db_name}
-    RDS_SECRET_ARN=${aws_db_instance.app.master_user_secret[0].secret_arn}
-  EOT
-
-  jenkins_casc = templatefile("${path.module}/templates/jenkins-casc.yaml.tftpl", {
-    admin_password = random_password.jenkins_admin.result
-    jenkins_url    = local.jenkins_url
-    job_name       = local.jenkins_job
-    repo_url       = var.github_repo_url
-    branch         = var.github_branch
-  })
-}
-
-resource "terraform_data" "deployer_setup" {
-  triggers_replace = {
-    instance_id = aws_instance.deployer.id
-    config      = sha1("${local.deploy_env}${local.jenkins_casc}")
-  }
-
-  connection {
-    type        = "ssh"
-    host        = aws_eip.deployer.public_ip
-    user        = "ec2-user"
-    private_key = tls_private_key.deployer.private_key_openssh
-    timeout     = "10m" # the instance may still be booting
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "echo 'Waiting for user data (docker, kubectl, helm, Jenkins)...'",
-      "for i in $(seq 1 90); do [ -f /var/lib/eks-deployer-ready ] && break; sleep 10; done",
-      "[ -f /var/lib/eks-deployer-ready ] || { sudo tail -30 /var/log/user-data.log; exit 1; }",
-    ]
-  }
-
-  provisioner "file" {
-    content     = local.deploy_env
-    destination = "/tmp/eks-deploy.env"
-  }
-
-  provisioner "file" {
-    content     = local.jenkins_casc
-    destination = "/tmp/casc.yaml"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "sudo install -m 0644 -o root -g root /tmp/eks-deploy.env /etc/eks-deploy.env",
-      "sudo install -m 0600 -o jenkins -g jenkins /tmp/casc.yaml /var/lib/jenkins/casc.yaml",
-      "rm -f /tmp/eks-deploy.env /tmp/casc.yaml",
-      "sudo systemctl restart jenkins",
-      "echo 'Waiting for Jenkins to start...'",
-      "for i in $(seq 1 60); do curl -s -o /dev/null -w '%%{http_code}' http://localhost:8080/login | grep -q 200 && break; sleep 5; done",
-      "curl -fsS -o /dev/null http://localhost:8080/login && echo 'Jenkins is up'",
-    ]
-  }
-
-  depends_on = [
-    aws_vpc_security_group_ingress_rule.deployer_ssh,
-    aws_route_table_association.public,
-  ]
-}
-```
-
-**Key points:**
-
-- `/etc/eks-deploy.env` holds the cluster, ECR, S3 and RDS settings. `deploy-app.sh` reads it, both when Terraform runs it and when Jenkins does. It contains no password, only the ARN of the Secrets Manager secret.
-- `random_password` creates the Jenkins admin password. Read it with `terraform output -raw jenkins_admin_password`.
-- Jenkins Configuration as Code (`casc.yaml`) is applied at every Jenkins start, so the setup wizard is skipped and the job always matches Terraform. Change it in the template, not in the UI.
-- It re-runs (rewrites the files, restarts Jenkins) when the EC2 is replaced or any setting changes.
-- `%%{http_code}`: `%{` starts a template directive in Terraform strings, so it's escaped.
-
-#### `eks/terraform/templates/jenkins-casc.yaml.tftpl`
-
-**Why:** The Jenkins configuration: a local `admin` user, no anonymous access, and the pipeline job `eks-sample-app`.
-
-Create it: `mkdir -p eks/terraform/templates && code eks/terraform/templates/jenkins-casc.yaml.tftpl`, then paste:
-
-```yaml
-# Jenkins Configuration as Code, rendered by eks/terraform/jenkins.tf to /var/lib/jenkins/casc.yaml.
-# Jenkins applies it at every start, so change it here (and terraform apply), not in the UI.
-jenkins:
-  systemMessage: "EKS sample app CI/CD - configured by Terraform (eks/terraform/jenkins.tf)"
-  numExecutors: 1
-  securityRealm:
-    local:
-      allowsSignup: false
-      users:
-        - id: "admin"
-          password: "${admin_password}"
-  authorizationStrategy:
-    loggedInUsersCanDoAnything:
-      allowAnonymousRead: false
-
-unclassified:
-  location:
-    url: "${jenkins_url}"
-
-jobs:
-  - script: |
-      pipelineJob('${job_name}') {
-        description('Builds app/ and deploys it to the private EKS cluster on every push to ${branch}. Pipeline: eks/Jenkinsfile')
-        properties {
-          disableConcurrentBuilds()
-          pipelineTriggers {
-            triggers {
-              githubPush()                                  // GitHub webhook -> /github-webhook/
-              pollSCM { scmpoll_spec('H/2 * * * *') }       // fallback when no webhook is set up
-            }
-          }
-        }
-        definition {
-          cpsScm {
-            scm {
-              git {
-                remote { url('${repo_url}') }
-                branch('*/${branch}')
-              }
-            }
-            scriptPath('eks/Jenkinsfile')
-            lightweight(false) // full checkout: records the repo/branch, so polling and the webhook work
-          }
-        }
-      }
-```
-
-**Key points:**
-
-- The `jobs:` entry is a Job DSL script (plugin `job-dsl`). It creates a pipeline job that checks out `github_repo_url` / `github_branch` and runs `eks/Jenkinsfile` from it.
-- **Triggers:** `githubPush()` builds as soon as the GitHub webhook calls `/github-webhook/`; `pollSCM` checks for new commits every 2 minutes in case the webhook isn't set up (adding a webhook needs admin rights on the repo).
-- The repo is public, so no Git credentials are needed. For a private repo, add a credential in the `credentials:` section and reference it with `credentials('<id>')` in `remote { }`.
-
-#### `eks/terraform/deploy.tf`
-
-**Why:** Makes `terraform apply` deploy the app too: it SSHes to the deployer, copies the code and runs the build + deploy. `terraform destroy` removes the ALB first.
-
-Create it: `code eks/terraform/deploy.tf` (or any editor), then paste:
-
-```hcl
-# First deploy of the app as part of "terraform apply", over SSH to the deployer EC2
-# (after that, Jenkins deploys every git push - see jenkins.tf and eks/Jenkinsfile):
-#   1. upload app/, eks/k8s/ and eks/scripts/deploy-app.sh from your laptop (file provisioner = scp),
-#      in the same layout as the git repo, so Jenkins runs the very same script from its checkout
-#   2. run deploy-app.sh: docker build + push to ECR, AWS Load Balancer Controller, ConfigMap,
-#      RDS Secret, Deployment, Service, Ingress (ALB), wait until the app answers
-# It runs again when your local app source, the manifests, the script, the settings or the EC2 change.
-
-locals {
-  app_dir     = "${path.module}/../../app"
-  k8s_dir     = "${path.module}/../k8s"
-  deploy_file = "${path.module}/../scripts/deploy-app.sh"
-  remote_dir  = "/home/ec2-user/eks-deploy" # = repo root layout: app/, eks/k8s/, eks/scripts/
-
-  # Hash of everything that ends up in the image or the cluster (bin/ and obj/ are build output)
-  app_files = sort([for f in fileset(local.app_dir, "**") : f
-  if !can(regex("^(bin|obj|\\.vs|build-check)/", f))])
-  deploy_hash = sha1(join(",", concat(
-    [for f in local.app_files : filesha1("${local.app_dir}/${f}")],
-    [for f in sort(fileset(local.k8s_dir, "*.yaml")) : filesha1("${local.k8s_dir}/${f}")],
-    [filesha1(local.deploy_file)],
-  )))
-  image_tag = "tf-${substr(local.deploy_hash, 0, 12)}" # new source -> new tag -> pods roll
-
-  ssh_connection = {
-    type        = "ssh"
-    host        = aws_eip.deployer.public_ip
-    user        = "ec2-user"
-    private_key = tls_private_key.deployer.private_key_openssh
-  }
-}
-
-resource "terraform_data" "deploy" {
-  triggers_replace = {
-    deploy_hash = local.deploy_hash
-    instance_id = aws_instance.deployer.id
-    deploy_env  = sha1(local.deploy_env) # cluster/ECR/S3/RDS settings (not Jenkins-only changes)
-  }
-
-  connection {
-    type        = local.ssh_connection.type
-    host        = local.ssh_connection.host
-    user        = local.ssh_connection.user
-    private_key = local.ssh_connection.private_key
-    timeout     = "10m"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "rm -rf ${local.remote_dir} && mkdir -p ${local.remote_dir}/app ${local.remote_dir}/eks/k8s ${local.remote_dir}/eks/scripts",
-    ]
-  }
-
-  # 1. copy the source and manifests (a trailing "/" copies the folder contents)
-  provisioner "file" {
-    source      = "${local.app_dir}/"
-    destination = "${local.remote_dir}/app"
-  }
-
-  provisioner "file" {
-    source      = "${local.k8s_dir}/"
-    destination = "${local.remote_dir}/eks/k8s"
-  }
-
-  provisioner "file" {
-    source      = local.deploy_file
-    destination = "${local.remote_dir}/eks/scripts/deploy-app.sh"
-  }
-
-  # 2. build + deploy (first run ~5-8 min: the .NET image is built from scratch)
-  provisioner "remote-exec" {
-    inline = [
-      "rm -rf ${local.remote_dir}/app/bin ${local.remote_dir}/app/obj",
-      "sudo bash ${local.remote_dir}/eks/scripts/deploy-app.sh ${local.image_tag}",
-    ]
-  }
-
-  depends_on = [
-    aws_eks_node_group.this,
-    aws_eks_addon.coredns,
-    aws_eks_access_policy_association.deployer,
-    aws_eks_pod_identity_association.app,
-    aws_eks_pod_identity_association.lb_controller,
-    aws_vpc_security_group_ingress_rule.api_from_deployer,
-    aws_vpc_security_group_ingress_rule.rds_from_pods,
-    aws_iam_role_policy.deployer,
-    aws_iam_role_policy.lb_controller,
-    aws_route_table_association.private,
-    terraform_data.ingress_cleanup,
-    terraform_data.deployer_setup, # writes /etc/eks-deploy.env
-  ]
-}
-
-# "terraform destroy" first deletes the Ingress over SSH, so the AWS Load Balancer Controller removes the
-# ALB and its security groups. Terraform doesn't know about them and they would block deleting the VPC.
-# Kept separate from terraform_data.deploy so a redeploy doesn't delete the ALB.
-resource "terraform_data" "ingress_cleanup" {
-  input = local.ssh_connection
-
-  provisioner "remote-exec" {
-    when       = destroy
-    on_failure = continue
-
-    connection {
-      type        = self.input.type
-      host        = self.input.host
-      user        = self.input.user
-      private_key = self.input.private_key
-    }
-
-    inline = [
-      "sudo systemctl stop jenkins || true", # no new deploy while tearing down
-      "kubectl delete ingress sample-app -n sample-app --ignore-not-found --wait --timeout 5m || true",
-      "helm uninstall aws-load-balancer-controller -n kube-system --wait --timeout 3m || true",
-    ]
-  }
-
-  # Destroyed (and its provisioner run) while everything it needs still exists: Terraform destroys
-  # these only AFTER this resource. Without the deployer's egress rule it can't reach the EKS API,
-  # and without the LB controller's add-ons/role the ALB is never removed.
-  depends_on = [
-    aws_eks_node_group.this,
-    aws_eks_addon.core,
-    aws_eks_access_policy_association.deployer,
-    aws_vpc_security_group_ingress_rule.api_from_deployer,
-    aws_vpc_security_group_ingress_rule.deployer_ssh,
-    aws_vpc_security_group_egress_rule.deployer_all,
-    aws_iam_role_policy.deployer,
-    aws_iam_role_policy.lb_controller,
-    aws_eks_pod_identity_association.lb_controller,
-    aws_route_table_association.public,
-    aws_route_table_association.private,
-    aws_nat_gateway.this,
-  ]
-}
-```
-
-**Key points:**
-
-- **Provisioners over SSH:** the `connection` block uses the deployer's public IP, `ec2-user` and the generated key. `file` provisioners copy `app/`, `eks/k8s/` and `deploy-app.sh` (like `scp`); `remote-exec` runs commands. Their output streams into the `terraform apply` log.
-- **When it redeploys:** `triggers_replace` holds a hash of every file in `app/` (minus `bin/`, `obj/`), the manifests and `deploy-app.sh`, the instance ID and the deploy settings (not Jenkins-only changes). Change any of them and the next `terraform apply` builds and deploys again. No change = nothing to do.
-- **Image tag** = the first 12 characters of that hash, so new code gets a new tag and the pods roll.
-- `depends_on` makes sure the nodes, CoreDNS, the deployer's access entry, Pod Identity and the API security group rule exist before the deploy starts.
-- **`ingress_cleanup`** has a destroy-time provisioner: on `terraform destroy` it deletes the Ingress (so the LB controller removes the ALB and its security groups, which Terraform doesn't know about and which would block deleting the VPC), then uninstalls the controller. It is a separate resource so that a redeploy doesn't delete the ALB. `on_failure = continue`: if the cluster is already broken, destroy still goes on.
-- Force a redeploy without code changes: `terraform apply -replace=terraform_data.deploy`.
-
-#### `eks/Jenkinsfile`
-
-**Why:** The pipeline the Jenkins job runs on every push.
-
-Create it: `code eks/Jenkinsfile` (or any editor), then paste:
-
-```groovy
-// Pipeline for the private EKS deployment. Jenkins runs on the deployer EC2 inside the EKS VPC
-// (eks/terraform/jenkins.tf creates the job "eks-sample-app" that points here).
-// Every push to the branch (GitHub webhook, or polling every 2 minutes) builds app/ with docker,
-// pushes it to ECR and rolls it out to the cluster with eks/scripts/deploy-app.sh.
-// Cluster, ECR, S3 and RDS settings come from /etc/eks-deploy.env (written by Terraform).
-
-pipeline {
-  agent any
-
-  triggers {
-    githubPush()            // instant, when the GitHub webhook is configured
-    pollSCM('H/2 * * * *')  // fallback: check the branch for new commits every ~2 minutes
-  }
-
-  options {
-    disableConcurrentBuilds()
-    timeout(time: 30, unit: 'MINUTES')
-    timestamps()
-    buildDiscarder(logRotator(numToKeepStr: '20'))
-  }
-
-  stages {
-    stage('Build and deploy to EKS') {
-      steps {
-        // Image tag = build number + commit, so every build is traceable in ECR and in the pods
-        sh 'bash eks/scripts/deploy-app.sh "${BUILD_NUMBER}-$(git rev-parse --short HEAD)"'
-      }
-    }
-  }
-
-  post {
-    always {
-      cleanWs() // the workspace is a full copy of the repo; free the disk for docker
-    }
-  }
-}
-```
-
-**Key points:**
-
-- Jenkins runs **on** the deployer EC2, so the pipeline calls `deploy-app.sh` directly: no SSH, no stored keys. docker, kubectl, helm and the AWS CLI use the EC2's IAM role.
-- Image tag `<build number>-<short commit>`: you can see in ECR and in `kubectl describe pod` exactly which commit is running.
-- `disableConcurrentBuilds()` + the lock in `deploy-app.sh`: only one deploy runs at a time, even when `terraform apply` deploys at the same moment.
-- This is separate from the repo-root `Jenkinsfile`, which belongs to the older EC2 stack in `terraform/`.
 
 ---
 
@@ -2051,7 +220,7 @@ Create it: `code eks/k8s/01-serviceaccount.yaml` (or any editor), then paste:
 
 ```yaml
 # EKS Pod Identity maps this service account to the IAM role with S3 upload access
-# (aws_eks_pod_identity_association.app in eks/terraform/cluster.tf) - no annotation needed.
+# (aws_eks_pod_identity_association.app in eks/terraform/modules/eks/main.tf) - no annotation needed.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -2061,7 +230,7 @@ metadata:
 
 **Key points:**
 
-- No annotation is needed (unlike the older IRSA method). The link is `aws_eks_pod_identity_association.app` in `cluster.tf`.
+- No annotation is needed (unlike the older IRSA method). The link is `aws_eks_pod_identity_association.app` in `modules/eks/main.tf`.
 
 #### `eks/k8s/02-deployment.yaml`
 
@@ -2226,7 +395,7 @@ spec:
 All except `deploy-app.sh` run on **your laptop**. Make them executable once:
 
 ```bash
-chmod +x eks/scripts/*.sh eks/terraform/scripts/deployer.sh
+chmod +x eks/scripts/*.sh eks/scripts/ci/*.sh eks/terraform/modules/deployer/scripts/deployer.sh
 ```
 
 #### `eks/scripts/lib.sh`
@@ -2238,7 +407,7 @@ Create it: `code eks/scripts/lib.sh` (or any editor), then paste:
 ```bash
 #!/bin/bash
 # Shared helpers for ssh.sh / kubectl.sh (run on your laptop).
-# Reads the Terraform outputs of eks/terraform and connects to the deployer EC2 over SSH.
+# Reads the Terraform outputs of eks/terraform (root module) and connects to the deployer EC2 over SSH.
 
 TF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../terraform" && pwd)
 
@@ -2277,16 +446,18 @@ Create it: `code eks/scripts/deploy-app.sh` (or any editor), then paste:
 #!/bin/bash
 # Builds the app and deploys it to the private EKS cluster. Runs ON the deployer EC2, started by:
 #   - Jenkins on every git push (eks/Jenkinsfile), as user jenkins, from its checkout of the repo
-#   - "terraform apply" (eks/terraform/deploy.tf) over SSH, as root, from the files copied from your laptop
+#   - "terraform apply" (eks/terraform/modules/app-deploy) over SSH, as root, from the files copied from your laptop
 # Steps:
-#   0. docker build app/ and push it to ECR (with the EC2's IAM role)
+#   0. docker build app/ (or reuse $SOURCE_IMAGE) and push it to ECR (with the EC2's IAM role)
 #   1. kubeconfig for the private cluster
 #   2. install/upgrade the AWS Load Balancer Controller (Helm)
 #   3. app ConfigMap (region, S3 bucket, folder) + Secret with the RDS connection string
 #   4. kubectl apply eks/k8s/ with the new image, wait for the rollout and the ALB address
 #   5. wait until the app answers through the ALB
-# Usage: deploy-app.sh <image_tag>
-# Settings (cluster, ECR, S3, RDS) come from /etc/eks-deploy.env, written by eks/terraform/jenkins.tf.
+# Usage: [SOURCE_IMAGE=<local image>] deploy-app.sh <image_tag>
+#   SOURCE_IMAGE: an image that is already built (and scanned by Trivy in eks/Jenkinsfile) - it is
+#   tagged and pushed as is, so the cluster runs exactly the image that passed the scan.
+# Settings (cluster, ECR, S3, RDS) come from /etc/eks-deploy.env, written by eks/terraform/modules/jenkins.
 # Expected layout = the git repo: <root>/app/Dockerfile, <root>/eks/k8s/*.yaml, <root>/eks/scripts/deploy-app.sh
 set -euo pipefail
 export PATH=/usr/local/bin:$PATH # sudo's secure_path doesn't include it (kubectl, helm)
@@ -2303,8 +474,8 @@ REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 APP_DIR=$REPO_ROOT/app
 K8S_DIR=$REPO_ROOT/eks/k8s
 NAMESPACE=sample-app                 # must match eks/k8s/*.yaml
-LBC_SA=aws-load-balancer-controller  # must match local.lbc_service_account in eks/terraform/provider.tf
-LBC_CHART_VERSION=3.6.2              # same version as eks/terraform/policies/lb-controller-iam-policy.json
+LBC_SA=aws-load-balancer-controller  # must match local.lbc_service_account in eks/terraform/main.tf
+LBC_CHART_VERSION=3.6.2              # same version as eks/terraform/modules/eks/policies/lb-controller-iam-policy.json
 
 # Terraform and Jenkins may both deploy at the same time: take turns
 exec 9>>/var/lib/eks-deploy.lock
@@ -2313,8 +484,13 @@ flock 9
 
 echo "==> Build and push $IMAGE"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ECR_REPO%%/*}"
-docker build -q -t "$IMAGE" "$APP_DIR"
+if [ -n "${SOURCE_IMAGE:-}" ]; then
+  docker tag "$SOURCE_IMAGE" "$IMAGE" # the image Jenkins built and scanned
+else
+  docker build -q -t "$IMAGE" "$APP_DIR"
+fi
 docker push -q "$IMAGE"
+docker rmi "$IMAGE" >/dev/null # it is in ECR now; keeps the deployer's disk from filling up
 docker image prune -f >/dev/null
 
 echo "==> Connect to private cluster $CLUSTER"
@@ -2326,7 +502,7 @@ fi
 kubectl get nodes -o wide
 
 echo "==> AWS Load Balancer Controller $LBC_CHART_VERSION"
-# Its IAM role comes from Pod Identity (eks/terraform/cluster.tf)
+# Its IAM role comes from Pod Identity (eks/terraform/modules/eks)
 helm repo add eks https://aws.github.io/eks-charts --force-update >/dev/null
 helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
   --namespace kube-system \
@@ -2412,8 +588,8 @@ echo "  ./eks/scripts/kubectl.sh describe ingress sample-app -n sample-app"
 
 **Key points:**
 
-- Usage: `deploy-app.sh <image_tag>`. Jenkins runs it as `jenkins` from its checkout; `deploy.tf` runs it with `sudo` from the files copied from your laptop. Both have the repo layout, so the script finds `app/` and `eks/k8s/` relative to itself.
-- Settings come from `/etc/eks-deploy.env` (written by `jenkins.tf`).
+- Usage: `deploy-app.sh <image_tag>`. Jenkins runs it as `jenkins` from its checkout; `modules/app-deploy` runs it with `sudo` from the files copied from your laptop. Both have the repo layout, so the script finds `app/` and `eks/k8s/` relative to itself.
+- Settings come from `/etc/eks-deploy.env` (written by `modules/jenkins`).
 - `flock` on `/var/lib/eks-deploy.lock`: if Terraform and Jenkins deploy at the same time, the second one waits.
 - `PATH=/usr/local/bin:$PATH`: kubectl and helm live there, and `sudo` drops it from `PATH`.
 - **Build + push:** `aws ecr get-login-password | docker login` uses the deployer's IAM role. `${ECR_REPO%%/*}` keeps only the registry host. `-q` keeps the apply log short.
@@ -2422,8 +598,24 @@ echo "  ./eks/scripts/kubectl.sh describe ingress sample-app -n sample-app"
 - `keepTLSSecret=true` + `rollout restart`: the controller's admission webhook uses a self-signed certificate stored in a Secret, and the pods read it only at startup. Without these, a second `helm upgrade` creates a new certificate while old pods keep serving the old one. Applying the Service/Ingress then fails with *x509: certificate signed by unknown authority*.
 - **ConfigMap:** `kubectl create configmap ... --dry-run=client -o yaml | kubectl apply -f -` means create-or-update.
 - **RDS Secret:** reads the username and password from Secrets Manager and stores the whole connection string in the Secret `sample-app-db`. The Deployment loads it with `envFrom`, so the app sees `ConnectionStrings__Rds`.
+- **`SOURCE_IMAGE`:** Jenkins passes the image it already built and scanned with Trivy. The script only tags and pushes it, so the cluster runs exactly the image that passed the scan. `terraform apply` doesn't set it and the script builds the image itself.
 - **Deploy:** `sed` swaps `IMAGE_PLACEHOLDER` for the real image. `rollout restart` makes ConfigMap/Secret changes take effect. `rollout status` waits up to 5 minutes and prints pod details on failure.
 - **ALB address:** waits for the Ingress hostname, then curls the ALB until it answers (a new ALB needs 2-4 minutes for DNS and health checks) and prints the Swagger URL.
+
+#### `eks/scripts/ci/trivy-scan.sh` and `eks/scripts/ci/sonar-gate.sh`
+
+**Why:** The two scan gates of `eks/Jenkinsfile`. They run on the deployer EC2 (as the `jenkins` user) and exit
+with 1 when they find something, which fails the Jenkins stage and skips the deploy.
+
+- `trivy-scan.sh source` scans `app/` and `eks/` for hardcoded secrets and Dockerfile/Terraform/Kubernetes
+  misconfigurations. `trivy-scan.sh image <image>` scans the built image: OS packages and the app's NuGet
+  packages (from the published `deps.json`). Both fail on **HIGH or CRITICAL**. The image scan ignores CVEs that
+  have no fix released yet (`--ignore-unfixed`): there is nothing to upgrade to, so they would block every deploy.
+- Accepted findings go in `.trivyignore` at the repo root, one ID per line with the reason as a comment.
+- `sonar-gate.sh` reads `report-task.txt` (written by the scanner), waits until SonarQube has processed the
+  analysis, then fails when the **quality gate is ERROR** or there is **any open HIGH/BLOCKER issue**.
+  The second check matters: the default quality gate only looks at *new code*, and on the very first analysis
+  it passes whatever the code contains. No SonarQube -> Jenkins webhook is needed.
 
 #### `eks/scripts/ssh.sh`
 
@@ -2493,7 +685,7 @@ export GODEBUG=tlsmlkem=1   # see section 2 (skip if it is in ~/.bashrc)
 terraform init        # downloads the aws, tls, local, http and random providers
 terraform fmt         # formats the files
 terraform validate    # checks syntax and references
-terraform plan        # should say: Plan: 64 to add, 0 to change, 0 to destroy
+terraform plan        # should say: Plan: 71 to add, 0 to change, 0 to destroy
 terraform apply       # type "yes"; about 25-30 minutes (cluster ~10, RDS ~5, first image build ~5-8)
 terraform output
 ```
@@ -2501,23 +693,23 @@ terraform output
 The end of the apply log (shortened):
 
 ```
-terraform_data.deploy (remote-exec): Connecting to remote host via SSH...
-terraform_data.deploy (remote-exec):   Host: 13.x.x.x
-terraform_data.deploy (remote-exec):   User: ec2-user
-terraform_data.deploy (remote-exec): Connected!
-terraform_data.deployer_setup (remote-exec): Waiting for user data (docker, kubectl, helm, Jenkins)...
-terraform_data.deployer_setup (remote-exec): Jenkins is up
-terraform_data.deploy (remote-exec): ==> Waiting for the deploy lock
-terraform_data.deploy: Provisioning with 'file'...
-terraform_data.deploy (remote-exec): ==> Build and push <account>.dkr.ecr.ap-south-1.amazonaws.com/sample-dev-ap-south-1-ecr-app:tf-3f9c2a1b7d4e
-terraform_data.deploy (remote-exec): ==> Connect to private cluster sample-dev-ap-south-1-eks-app
-terraform_data.deploy (remote-exec): ip-10-20-130-12...   Ready   <none>   10m   v1.37.x   10.20.130.12   <none>
-terraform_data.deploy (remote-exec): ==> AWS Load Balancer Controller 3.6.2
-terraform_data.deploy (remote-exec): ==> Deploy ...
-terraform_data.deploy (remote-exec): deployment "sample-app" successfully rolled out
-terraform_data.deploy (remote-exec): ==> Waiting for http://sampleapp-eks-xxxxxxxx.ap-south-1.elb.amazonaws.com ........
-terraform_data.deploy (remote-exec): App is up:
-terraform_data.deploy (remote-exec):   Swagger UI : http://sampleapp-eks-xxxxxxxx.ap-south-1.elb.amazonaws.com/swagger
+module.app_deploy.terraform_data.deploy (remote-exec): Connecting to remote host via SSH...
+module.app_deploy.terraform_data.deploy (remote-exec):   Host: 13.x.x.x
+module.app_deploy.terraform_data.deploy (remote-exec):   User: ec2-user
+module.app_deploy.terraform_data.deploy (remote-exec): Connected!
+module.jenkins.terraform_data.setup (remote-exec): Waiting for user data (docker, kubectl, helm, Trivy, SonarQube, Jenkins)...
+module.jenkins.terraform_data.setup (remote-exec): Jenkins is up
+module.app_deploy.terraform_data.deploy (remote-exec): ==> Waiting for the deploy lock
+module.app_deploy.terraform_data.deploy: Provisioning with 'file'...
+module.app_deploy.terraform_data.deploy (remote-exec): ==> Build and push <account>.dkr.ecr.ap-south-1.amazonaws.com/sample-dev-ap-south-1-ecr-app:tf-3f9c2a1b7d4e
+module.app_deploy.terraform_data.deploy (remote-exec): ==> Connect to private cluster sample-dev-ap-south-1-eks-app
+module.app_deploy.terraform_data.deploy (remote-exec): ip-10-20-130-12...   Ready   <none>   10m   v1.37.x   10.20.130.12   <none>
+module.app_deploy.terraform_data.deploy (remote-exec): ==> AWS Load Balancer Controller 3.6.2
+module.app_deploy.terraform_data.deploy (remote-exec): ==> Deploy ...
+module.app_deploy.terraform_data.deploy (remote-exec): deployment "sample-app" successfully rolled out
+module.app_deploy.terraform_data.deploy (remote-exec): ==> Waiting for http://sampleapp-eks-xxxxxxxx.ap-south-1.elb.amazonaws.com ........
+module.app_deploy.terraform_data.deploy (remote-exec): App is up:
+module.app_deploy.terraform_data.deploy (remote-exec):   Swagger UI : http://sampleapp-eks-xxxxxxxx.ap-south-1.elb.amazonaws.com/swagger
 ```
 
 ---
@@ -2535,6 +727,13 @@ terraform output -raw jenkins_admin_password; echo   # user: admin
 The job **eks-sample-app** is already there. **Run it once by hand** (*Build Now*): a pipeline job only learns
 which repo/branch to watch from its first checkout, so polling and the webhook start working after that build.
 
+**Give Jenkins a SonarQube token (once):** the SonarQube stages fail until Jenkins has a token.
+
+1. Open `terraform output -raw sonarqube_url` (`http://<elastic-ip>:9000/`), log in as `admin` / `admin` and set a new password.
+2. *My Account* -> *Security* -> *Generate Token* (type *Global Analysis Token*).
+3. Put it in `eks/terraform/terraform.tfvars` as `sonar_token = "squ_..."` (never in the `.example` file) and run
+   `terraform apply`. Jenkins restarts with the token stored as the credential `sonar-token`.
+
 **Connect GitHub (instant builds):** in the GitHub repo -> *Settings* -> *Webhooks* -> *Add webhook*:
 
 | Field | Value |
@@ -2544,6 +743,26 @@ which repo/branch to watch from its first checkout, so polling and the webhook s
 | Events | *Just the push event* |
 
 Adding a webhook needs admin rights on the repo. Without it, Jenkins still picks up a push within ~2 minutes (polling).
+
+**What every build runs (`eks/Jenkinsfile`):**
+
+| Stage | What it checks | Fails the build when |
+| --- | --- | --- |
+| Trivy: source scan | `app/` and `eks/`: hardcoded secrets, Dockerfile/Terraform/Kubernetes misconfigurations | any HIGH or CRITICAL finding not listed in `.trivyignore` |
+| SonarQube: analysis | builds `app/` with the SonarScanner for .NET and uploads the analysis | the build or the upload fails |
+| SonarQube: gate | quality gate + all open issues of the project | gate is ERROR, or any open HIGH/BLOCKER issue (bug, vulnerability or code smell) |
+| Build image | `docker build app/` | the image doesn't build |
+| Trivy: image scan | OS packages + NuGet packages in the image | any HIGH or CRITICAL CVE that has a fix |
+| Deploy to EKS | pushes **the scanned image** to ECR and rolls it out | rollout doesn't finish in 5 minutes |
+
+A failed stage stops the pipeline, so **nothing is deployed** and the running pods keep the last good image.
+The failed stage's log lists every finding (file, line, rule or CVE). Fix it and push again.
+
+If a finding is a false positive or an accepted risk:
+
+- **Trivy:** add its ID to `.trivyignore` (repo root) with a comment saying why.
+- **SonarQube:** open the issue in the SonarQube UI and mark it *False Positive* or *Accept*. It then no longer
+  counts as open.
 
 **Deploy a change:**
 
@@ -2568,7 +787,7 @@ sudo journalctl -u jenkins --since -10min      # Jenkins log
 ```
 
 `terraform apply` also deploys your **local** files when `app/`, `eks/k8s/` or `deploy-app.sh` changed
-(force it with `terraform apply -replace=terraform_data.deploy`). Whichever deploy runs last wins.
+(force it with `terraform apply -replace=module.app_deploy.terraform_data.deploy`). Whichever deploy runs last wins.
 
 ## 9. Access and test the app
 
@@ -2618,18 +837,22 @@ Useful commands:
 | Push doesn't start a build | No webhook, or wrong branch | Wait 2 minutes (polling). GitHub -> Settings -> Webhooks -> *Recent Deliveries* should show 200. Check `github_branch` |
 | Jenkins build: `eks/Jenkinsfile` not found | `eks/` isn't pushed to the branch | Commit and push the `eks/` folder |
 | Jenkins build: `permission denied ... docker.sock` | Jenkins started before it joined the docker group | `./eks/scripts/ssh.sh sudo systemctl restart jenkins` |
-| `/api/database/connection` returns 503 | Pods can't reach RDS, or the Secret is missing | `./eks/scripts/kubectl.sh get secret sample-app-db -n sample-app`; check the `rds_from_pods` rule in `rds.tf` |
+| `/api/database/connection` returns 503 | Pods can't reach RDS, or the Secret is missing | `./eks/scripts/kubectl.sh get secret sample-app-db -n sample-app`; check the `postgres` rule in `modules/rds/main.tf` |
 | `terraform destroy`: *DependencyViolation ... has some mapped public address(es)* on the internet gateway/subnets | The ALB created by Kubernetes is still there (the Ingress couldn't be deleted) | Delete the `sampleapp-eks` load balancer, its `k8s-...` target group and `k8s-...` security groups in the EC2 console, then `terraform destroy` again |
 | `ssh: Permission denied (publickey)` | Wrong key or user | Use `ec2-user` and `eks/terraform/deployer-key.pem` (`./eks/scripts/ssh.sh` does both) |
 | Apply stops after "Waiting for user data" | kubectl/helm download failed | The log tail is printed; or `./eks/scripts/ssh.sh sudo cat /var/log/user-data.log` |
 | `terraform plan` hangs on `STS: GetCallerIdentity` | The network stalls TLS handshakes without ML-KEM | `export GODEBUG=tlsmlkem=1` (section 2) |
+| Stage *Trivy: ...* fails | Trivy found a HIGH/CRITICAL secret, misconfiguration or CVE | The table in the log names the file/package. Fix it (update the base image or package), or add an accepted ID to `.trivyignore` |
+| Stage *SonarQube: gate* fails | Quality gate ERROR or open HIGH/BLOCKER issues | The log lists each issue with file:line and rule; fix it, or mark it in the SonarQube UI |
+| Stage *SonarQube: analysis* fails: `Could not find credentials entry with ID 'sonar-token'` | `sonar_token` not set yet | Section 8: generate the token, set `sonar_token`, `terraform apply` |
+| `sonar-gate.sh`: `401` | Token deleted or wrong | Generate a new token, update `sonar_token`, `terraform apply` |
 | Build fails | Dockerfile/app error, or out of disk | The error is in the Jenkins console (or the `terraform apply` log); fix it and push again |
 | kubectl from your laptop times out | Expected: the API is private | Use `./eks/scripts/kubectl.sh` |
 | Node group stuck in *Creating*, 0 nodes | Instance type not allowed (Free plan) | EC2 -> Auto Scaling groups -> `eks-...-ng-default` -> *Activity*. Use a Free Tier type such as c7i-flex.large |
 | Nodes not `Ready` | Add-ons still installing, or no NAT route | `./eks/scripts/kubectl.sh get pods -n kube-system` |
 | Pods in `ImagePullBackOff` | Image not pushed | `./eks/scripts/kubectl.sh describe pod -n sample-app -l app=sample-app` |
 | Pods in `CrashLoopBackOff` | App error | `./eks/scripts/kubectl.sh logs -n sample-app deployment/sample-app` |
-| `failed calling webhook "mservice.elbv2.k8s.aws"` ... `x509: certificate signed by unknown authority` | LB controller pods serve an old webhook certificate | `terraform apply -replace=terraform_data.deploy` (it restarts the controller), or `./eks/scripts/kubectl.sh rollout restart deployment/aws-load-balancer-controller -n kube-system` |
+| `failed calling webhook "mservice.elbv2.k8s.aws"` ... `x509: certificate signed by unknown authority` | LB controller pods serve an old webhook certificate | `terraform apply -replace=module.app_deploy.terraform_data.deploy` (it restarts the controller), or `./eks/scripts/kubectl.sh rollout restart deployment/aws-load-balancer-controller -n kube-system` |
 | AWS output stops at `(END)` | AWS CLI pager | Press `q`, or `export AWS_PAGER=""` |
 | Ingress has no address | LB controller not running, or subnet tags missing | `./eks/scripts/kubectl.sh logs -n kube-system deployment/aws-load-balancer-controller --tail 50` |
 | ALB returns 502/503 | Targets still registering | Wait 2-3 minutes; check target group health in the EC2 console |

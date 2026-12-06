@@ -9,24 +9,24 @@ output "aws_profile" {
 }
 
 output "cluster_name" {
-  value = aws_eks_cluster.this.name
+  value = module.eks.cluster_name
 }
 
 output "cluster_endpoint" {
   description = "Private API endpoint - only reachable from inside the VPC"
-  value       = aws_eks_cluster.this.endpoint
+  value       = module.eks.cluster_endpoint
 }
 
 output "vpc_id" {
-  value = aws_vpc.this.id
+  value = module.vpc.vpc_id
 }
 
 output "ecr_repository_url" {
-  value = aws_ecr_repository.app.repository_url
+  value = module.ecr.repository_url
 }
 
 output "s3_bucket" {
-  value = aws_s3_bucket.this.bucket
+  value = module.s3.bucket
 }
 
 output "s3_upload_prefix" {
@@ -34,31 +34,31 @@ output "s3_upload_prefix" {
 }
 
 output "deployer_instance_id" {
-  value = aws_instance.deployer.id
+  value = module.deployer.instance_id
 }
 
 output "deployer_public_ip" {
   description = "SSH target for eks/scripts/ssh.sh and kubectl.sh (Elastic IP)"
-  value       = local.deployer_ip
+  value       = module.deployer.public_ip
 }
 
 output "deployer_key_file" {
-  value = abspath(local_sensitive_file.deployer_key.filename)
+  value = module.deployer.key_file
 }
 
 output "ssh_command" {
-  value = "ssh -i ${abspath(local_sensitive_file.deployer_key.filename)} ec2-user@${local.deployer_ip}"
+  value = "ssh -i ${module.deployer.key_file} ec2-user@${module.deployer.public_ip}"
 }
 
 output "image_tag" {
   description = "Tag of the image deployed by the last terraform apply (Jenkins builds use <build>-<commit>)"
-  value       = local.image_tag
+  value       = module.app_deploy.image_tag
 }
 
-########## Jenkins ##########
+########## Jenkins / SonarQube ##########
 
 output "jenkins_url" {
-  value = local.jenkins_url
+  value = module.jenkins.url
 }
 
 output "jenkins_admin_user" {
@@ -66,30 +66,30 @@ output "jenkins_admin_user" {
 }
 
 output "jenkins_admin_password" {
-  value     = random_password.jenkins_admin.result
+  value     = module.jenkins.admin_password
   sensitive = true # terraform output -raw jenkins_admin_password
 }
 
 output "jenkins_job_url" {
-  value = "${local.jenkins_url}job/${local.jenkins_job}/"
+  value = module.jenkins.job_url
 }
 
 output "github_webhook_url" {
   description = "GitHub repo -> Settings -> Webhooks -> Add webhook: this Payload URL, content type application/json, just the push event"
-  value       = "${local.jenkins_url}github-webhook/"
+  value       = module.jenkins.github_webhook_url
+}
+
+output "sonarqube_url" {
+  value = module.jenkins.sonarqube_url
 }
 
 ########## RDS ##########
 
 output "rds_endpoint" {
-  value = aws_db_instance.app.endpoint
+  value = module.rds.endpoint
 }
 
 output "rds_secret_arn" {
   description = "Secrets Manager secret with the RDS master username/password"
-  value       = aws_db_instance.app.master_user_secret[0].secret_arn
-}
-
-output "sonarqube_url" {
-  value = "http://${local.deployer_ip}:9000/"
+  value       = module.rds.master_user_secret_arn
 }

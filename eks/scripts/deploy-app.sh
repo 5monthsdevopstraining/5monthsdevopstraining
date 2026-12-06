@@ -1,16 +1,18 @@
 #!/bin/bash
 # Builds the app and deploys it to the private EKS cluster. Runs ON the deployer EC2, started by:
 #   - Jenkins on every git push (eks/Jenkinsfile), as user jenkins, from its checkout of the repo
-#   - "terraform apply" (eks/terraform/deploy.tf) over SSH, as root, from the files copied from your laptop
+#   - "terraform apply" (eks/terraform/modules/app-deploy) over SSH, as root, from the files copied from your laptop
 # Steps:
-#   0. docker build app/ and push it to ECR (with the EC2's IAM role)
+#   0. docker build app/ (or reuse $SOURCE_IMAGE) and push it to ECR (with the EC2's IAM role)
 #   1. kubeconfig for the private cluster
 #   2. install/upgrade the AWS Load Balancer Controller (Helm)
 #   3. app ConfigMap (region, S3 bucket, folder) + Secret with the RDS connection string
 #   4. kubectl apply eks/k8s/ with the new image, wait for the rollout and the ALB address
 #   5. wait until the app answers through the ALB
-# Usage: deploy-app.sh <image_tag>
-# Settings (cluster, ECR, S3, RDS) come from /etc/eks-deploy.env, written by eks/terraform/jenkins.tf.
+# Usage: [SOURCE_IMAGE=<local image>] deploy-app.sh <image_tag>
+#   SOURCE_IMAGE: an image that is already built (and scanned by Trivy in eks/Jenkinsfile) - it is
+#   tagged and pushed as is, so the cluster runs exactly the image that passed the scan.
+# Settings (cluster, ECR, S3, RDS) come from /etc/eks-deploy.env, written by eks/terraform/modules/jenkins.
 # Expected layout = the git repo: <root>/app/Dockerfile, <root>/eks/k8s/*.yaml, <root>/eks/scripts/deploy-app.sh
 set -euo pipefail
 export PATH=/usr/local/bin:$PATH # sudo's secure_path doesn't include it (kubectl, helm)
@@ -27,8 +29,8 @@ REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 APP_DIR=$REPO_ROOT/app
 K8S_DIR=$REPO_ROOT/eks/k8s
 NAMESPACE=sample-app                 # must match eks/k8s/*.yaml
-LBC_SA=aws-load-balancer-controller  # must match local.lbc_service_account in eks/terraform/provider.tf
-LBC_CHART_VERSION=3.6.2              # same version as eks/terraform/policies/lb-controller-iam-policy.json
+LBC_SA=aws-load-balancer-controller  # must match local.lbc_service_account in eks/terraform/main.tf
+LBC_CHART_VERSION=3.6.2              # same version as eks/terraform/modules/eks/policies/lb-controller-iam-policy.json
 
 # Terraform and Jenkins may both deploy at the same time: take turns
 exec 9>>/var/lib/eks-deploy.lock
@@ -37,8 +39,13 @@ flock 9
 
 echo "==> Build and push $IMAGE"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ECR_REPO%%/*}"
-docker build -q -t "$IMAGE" "$APP_DIR"
+if [ -n "${SOURCE_IMAGE:-}" ]; then
+  docker tag "$SOURCE_IMAGE" "$IMAGE" # the image Jenkins built and scanned
+else
+  docker build -q -t "$IMAGE" "$APP_DIR"
+fi
 docker push -q "$IMAGE"
+docker rmi "$IMAGE" >/dev/null # it is in ECR now; keeps the deployer's disk from filling up
 docker image prune -f >/dev/null
 
 echo "==> Connect to private cluster $CLUSTER"
@@ -50,7 +57,7 @@ fi
 kubectl get nodes -o wide
 
 echo "==> AWS Load Balancer Controller $LBC_CHART_VERSION"
-# Its IAM role comes from Pod Identity (eks/terraform/cluster.tf)
+# Its IAM role comes from Pod Identity (eks/terraform/modules/eks)
 helm repo add eks https://aws.github.io/eks-charts --force-update >/dev/null
 helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
   --namespace kube-system \
