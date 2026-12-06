@@ -48,7 +48,7 @@ deploy, test and clean up. Follow it from top to bottom.
 and start Jenkins (`modules/jenkins`) -> upload `app/` + manifests and run `deploy-app.sh` (`modules/app-deploy`).
 
 **Every later deploy (`git push`):** GitHub webhook -> Jenkins job `eks-sample-app` -> `eks/Jenkinsfile` ->
-Trivy source scan -> SonarQube analysis + gate -> docker build -> Trivy image scan -> `deploy-app.sh` -> push the
+docker build -> SonarQube analysis + quality gate -> Trivy scan (source + image) -> `deploy-app.sh` -> push the
 scanned image to ECR -> helm + kubectl apply over the private endpoint -> pods roll out.
 Any HIGH/CRITICAL finding (Trivy) or HIGH/BLOCKER issue / failed quality gate (SonarQube) fails the build
 **before** the deploy stage, so nothing is deployed (section 8).
@@ -748,12 +748,15 @@ Adding a webhook needs admin rights on the repo. Without it, Jenkins still picks
 
 | Stage | What it checks | Fails the build when |
 | --- | --- | --- |
-| Trivy: source scan | `app/` and `eks/`: hardcoded secrets, Dockerfile/Terraform/Kubernetes misconfigurations | any HIGH or CRITICAL finding not listed in `.trivyignore` |
-| SonarQube: analysis | builds `app/` with the SonarScanner for .NET and uploads the analysis | the build or the upload fails |
-| SonarQube: gate | quality gate + all open issues of the project | gate is ERROR, or any open HIGH/BLOCKER issue (bug, vulnerability or code smell) |
-| Build image | `docker build app/` | the image doesn't build |
-| Trivy: image scan | OS packages + NuGet packages in the image | any HIGH or CRITICAL CVE that has a fix |
-| Deploy to EKS | pushes **the scanned image** to ECR and rolls it out | rollout doesn't finish in 5 minutes |
+| Build | `docker build app/` | the image doesn't build |
+| SonarQube Analysis | builds `app/` with the SonarScanner for .NET and uploads the analysis | the build or the upload fails |
+| Quality Gate | quality gate + all open issues of the project | gate is ERROR, or any open HIGH/BLOCKER issue (bug, vulnerability or code smell) |
+| Trivy Scan | source: secrets + Dockerfile/Terraform/Kubernetes misconfigurations in `app/` and `eks/`; image: OS + NuGet packages | any HIGH or CRITICAL finding (image: only CVEs that have a fix) not listed in `.trivyignore` |
+| Deploy | pushes **the scanned image** to ECR and rolls it out | rollout doesn't finish in 5 minutes |
+
+**Watch the stages:** the job page (*eks-sample-app*) shows the **Stage View** table with every build's stages,
+times and status; inside a build, **Pipeline Overview** shows the live stage graph and each stage's log.
+Both plugins are installed by `modules/jenkins` (`terraform apply`).
 
 A failed stage stops the pipeline, so **nothing is deployed** and the running pods keep the last good image.
 The failed stage's log lists every finding (file, line, rule or CVE). Fix it and push again.
@@ -842,9 +845,9 @@ Useful commands:
 | `ssh: Permission denied (publickey)` | Wrong key or user | Use `ec2-user` and `eks/terraform/deployer-key.pem` (`./eks/scripts/ssh.sh` does both) |
 | Apply stops after "Waiting for user data" | kubectl/helm download failed | The log tail is printed; or `./eks/scripts/ssh.sh sudo cat /var/log/user-data.log` |
 | `terraform plan` hangs on `STS: GetCallerIdentity` | The network stalls TLS handshakes without ML-KEM | `export GODEBUG=tlsmlkem=1` (section 2) |
-| Stage *Trivy: ...* fails | Trivy found a HIGH/CRITICAL secret, misconfiguration or CVE | The table in the log names the file/package. Fix it (update the base image or package), or add an accepted ID to `.trivyignore` |
-| Stage *SonarQube: gate* fails | Quality gate ERROR or open HIGH/BLOCKER issues | The log lists each issue with file:line and rule; fix it, or mark it in the SonarQube UI |
-| Stage *SonarQube: analysis* fails: `Could not find credentials entry with ID 'sonar-token'` | `sonar_token` not set yet | Section 8: generate the token, set `sonar_token`, `terraform apply` |
+| Stage *Trivy Scan* fails | Trivy found a HIGH/CRITICAL secret, misconfiguration or CVE | The table in the log names the file/package. Fix it (update the base image or package), or add an accepted ID to `.trivyignore` |
+| Stage *Quality Gate* fails | Quality gate ERROR or open HIGH/BLOCKER issues | The log lists each issue with file:line and rule; fix it, or mark it in the SonarQube UI |
+| Stage *SonarQube Analysis* fails: `Could not find credentials entry with ID 'sonar-token'` | `sonar_token` not set yet | Section 8: generate the token, set `sonar_token`, `terraform apply` |
 | `sonar-gate.sh`: `401` | Token deleted or wrong | Generate a new token, update `sonar_token`, `terraform apply` |
 | Build fails | Dockerfile/app error, or out of disk | The error is in the Jenkins console (or the `terraform apply` log); fix it and push again |
 | kubectl from your laptop times out | Expected: the API is private | Use `./eks/scripts/kubectl.sh` |

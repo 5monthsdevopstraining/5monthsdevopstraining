@@ -12,6 +12,10 @@ resource "random_password" "admin" {
 locals {
   url = "http://${var.host}:8080/"
 
+  # Extra plugins on top of the ones baked in by deployer.sh (adding them there would replace the EC2).
+  # pipeline-stage-view: stage table on the job page | pipeline-graph-view: live stage graph per build
+  extra_plugins = ["pipeline-stage-view", "pipeline-graph-view"]
+
   casc = templatefile("${path.module}/templates/jenkins-casc.yaml.tftpl", {
     admin_password = random_password.admin.result
     jenkins_url    = local.url
@@ -26,6 +30,7 @@ resource "terraform_data" "setup" {
   triggers_replace = {
     instance_id = var.instance_id
     config      = sha1("${var.deploy_env}${local.casc}")
+    plugins     = join(",", local.extra_plugins)
   }
 
   connection {
@@ -59,6 +64,9 @@ resource "terraform_data" "setup" {
       "sudo install -m 0644 -o root -g root /tmp/eks-deploy.env /etc/eks-deploy.env",
       "sudo install -m 0600 -o jenkins -g jenkins /tmp/casc.yaml /var/lib/jenkins/casc.yaml",
       "rm -f /tmp/eks-deploy.env /tmp/casc.yaml",
+      "echo 'Installing Jenkins plugins: ${join(" ", local.extra_plugins)}'",
+      "for i in 1 2 3; do sudo java -jar /opt/jenkins-plugin-manager.jar --war /usr/share/java/jenkins.war --plugin-download-directory /var/lib/jenkins/plugins --plugins ${join(" ", local.extra_plugins)} && break; sleep 10; done",
+      "sudo chown -R jenkins:jenkins /var/lib/jenkins/plugins",
       "sudo systemctl restart jenkins",
       "echo 'Waiting for Jenkins to start...'",
       "for i in $(seq 1 60); do curl -s -o /dev/null -w '%%{http_code}' http://localhost:8080/login | grep -q 200 && break; sleep 5; done",

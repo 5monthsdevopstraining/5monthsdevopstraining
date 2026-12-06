@@ -2,10 +2,11 @@
 // (eks/terraform/modules/jenkins creates the job "eks-sample-app" that points here).
 // Every push to the branch (GitHub webhook, or polling every 2 minutes) runs:
 //
-//   Trivy source scan -> SonarQube analysis -> SonarQube gate -> build image -> Trivy image scan -> deploy
+//   Build -> SonarQube Analysis -> Quality Gate -> Trivy Scan (source + image) -> Deploy
 //
 // Each scan is a gate: a HIGH or CRITICAL finding fails the build and the later stages (and so
-// the deploy) are skipped. The cluster only ever gets an image that passed every scan.
+// the deploy) are skipped. Jenkins shows the stages on the job page (Stage View) and per build
+// (Pipeline Overview); both plugins are installed by eks/terraform/modules/jenkins. The cluster only ever gets an image that passed every scan.
 //   Trivy     : eks/scripts/ci/trivy-scan.sh  (accepted findings: .trivyignore in the repo root)
 //   SonarQube : eks/scripts/ci/sonar-gate.sh  (quality gate + no open HIGH/BLOCKER issues)
 // Cluster, ECR, S3 and RDS settings come from /etc/eks-deploy.env (written by Terraform).
@@ -33,14 +34,14 @@ pipeline {
   }
 
   stages {
-    stage('Trivy: source scan') {
+    stage('Build') {
       steps {
-        // Hardcoded secrets, Dockerfile/Terraform/Kubernetes misconfigurations in app/ and eks/
-        sh 'bash eks/scripts/ci/trivy-scan.sh source'
+        // The app image; the same image is scanned by Trivy and deployed (never rebuilt)
+        sh 'docker build -t "$IMAGE" "$APP_DIR"'
       }
     }
 
-    stage('SonarQube: analysis') {
+    stage('SonarQube Analysis') {
       steps {
         withSonarQubeEnv('sonarqube') {
           // SonarScanner for .NET inside the SDK image: begin -> build -> end.
@@ -67,7 +68,7 @@ pipeline {
       }
     }
 
-    stage('SonarQube: gate') {
+    stage('Quality Gate') {
       steps {
         withSonarQubeEnv('sonarqube') {
           // Waits for SonarQube to process the analysis, then fails on a failed quality gate
@@ -77,20 +78,16 @@ pipeline {
       }
     }
 
-    stage('Build image') {
+    stage('Trivy Scan') {
       steps {
-        sh 'docker build -t "$IMAGE" "$APP_DIR"'
-      }
-    }
-
-    stage('Trivy: image scan') {
-      steps {
-        // OS packages of the base image + the app's NuGet packages (from the published deps.json)
+        // 1. source: hardcoded secrets, Dockerfile/Terraform/Kubernetes misconfigurations in app/ and eks/
+        sh 'bash eks/scripts/ci/trivy-scan.sh source'
+        // 2. image: OS packages of the base image + the app's NuGet packages (from the published deps.json)
         sh 'bash eks/scripts/ci/trivy-scan.sh image "$IMAGE"'
       }
     }
 
-    stage('Deploy to EKS') {
+    stage('Deploy') {
       steps {
         // Pushes the scanned image (not a rebuild) as <build>-<commit>, so every build is traceable
         // in ECR and in the pods, then rolls it out with kubectl
