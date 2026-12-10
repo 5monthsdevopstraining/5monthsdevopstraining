@@ -1,0 +1,7 @@
+bin/
+obj/
+build-check/
+*.tar.gz
+.vs/
+.vscode/
+*.user
