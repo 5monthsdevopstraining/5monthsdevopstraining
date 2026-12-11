@@ -1,0 +1,58 @@
+---
+- name: Deploy myapp
+  hosts: app
+  become: true
+  vars:
+    app_name: myapp
+    ports: { dev: 8081, uat: 8082 }
+    base_dir: "/opt/{{ app_name }}/{{ target_env }}"
+    release_dir: "{{ base_dir }}/releases/{{ app_version }}"
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - target_env in ports
+          - app_version is defined
+          - artifact is defined
+
+    - name: Release directory
+      ansible.builtin.file:
+        path: "{{ release_dir }}"
+        state: directory
+        owner: appuser
+
+    - name: Copy and extract artifact
+      ansible.builtin.unarchive:
+        src: "{{ artifact }}"
+        dest: "{{ release_dir }}"
+        owner: appuser
+
+    - name: Environment file
+      ansible.builtin.copy:
+        dest: "{{ base_dir }}/app.env"
+        content: |
+          ASPNETCORE_URLS=http://0.0.0.0:{{ ports[target_env] }}
+          ASPNETCORE_ENVIRONMENT={{ 'Development' if target_env == 'dev' else 'Staging' }}
+          APP_ENV={{ target_env }}
+          APP_VERSION={{ app_version }}
+
+    - name: Point 'current' to this release
+      ansible.builtin.file:
+        src: "{{ release_dir }}"
+        dest: "{{ base_dir }}/current"
+        state: link
+        force: true
+
+    - name: Restart service
+      ansible.builtin.systemd:
+        name: "{{ app_name }}@{{ target_env }}"
+        state: restarted
+        enabled: true
+
+    - name: Wait for app to start listening
+      ansible.builtin.wait_for:
+        port: "{{ ports[target_env] }}"
+        timeout: 120
+
+    - name: Keep only the last 5 releases
+      ansible.builtin.shell: "ls -1dt {{ base_dir }}/releases/* | tail -n +6 | xargs -r rm -rf"

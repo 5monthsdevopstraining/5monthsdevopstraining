@@ -1,0 +1,47 @@
+// No parameters{} block here: the VERSION dropdown is set up in the Jenkins UI.
+pipeline {
+  agent any
+  options { disableConcurrentBuilds() }
+  environment {
+    APP_NAME   = 'myapp'
+    BUCKET     = 'practice-dev-ap-south-1-s3-01-main'
+    AWS_REGION = 'ap-south-1'
+    ANSIBLE_HOST_KEY_CHECKING = 'False'
+  }
+  stages {
+    stage('Validate selection') {
+      steps {
+        script {
+          if (!params.VERSION || params.VERSION.startsWith('ERROR') || params.VERSION == 'NO_VERSIONS_FOUND') {
+            error "No valid version selected"
+          }
+          currentBuild.displayName = "#${BUILD_NUMBER} - ${params.VERSION}"
+        }
+      }
+    }
+    stage('Fetch artifact from S3') {
+      steps {
+        sh '/usr/local/bin/aws s3 cp "s3://$BUCKET/releases/$APP_NAME-$VERSION.tar.gz" . --region "$AWS_REGION"'
+      }
+    }
+    stage('Approval') {
+      steps {
+        timeout(time: 30, unit: 'MINUTES') {
+          input message: "Deploy version ${params.VERSION} to UAT?",
+                ok: 'Approve & Deploy',
+                submitter: 'admin'
+        }
+      }
+    }
+    stage('Deploy to UAT') {
+      steps {
+        sh '''
+          ansible-playbook -i /var/lib/jenkins/deploy-inventory.ini deploy/deploy.yml \
+            -e target_env=uat -e app_version="$VERSION" \
+            -e artifact="$WORKSPACE/$APP_NAME-$VERSION.tar.gz"
+        '''
+      }
+    }
+  }
+  post { cleanup { deleteDir() } }
+}

@@ -1,5 +1,5 @@
 bin/
 obj/
-*.tfstate*
-.terraform/
-terraform.tfvars
+publish/
+dist/
+*.tar.gz
