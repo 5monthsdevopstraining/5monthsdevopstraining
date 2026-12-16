@@ -11,3 +11,5 @@
 *.tfstate.backup
 terraform.tfvars
 crash.log
+deploy.env
+.env
