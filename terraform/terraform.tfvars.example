@@ -1,0 +1,4 @@
+aws_region  = "ap-southeast-2"
+region_code = "apse2"
+my_ip       = "x.x.x.x/32"
+ami_id      = "ami-xxxxxxxxxxxxxxxxx"

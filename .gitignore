@@ -1,0 +1,13 @@
+# .NET build output
+**/bin/
+**/obj/
+**/build-check/
+*.user
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+terraform.tfvars
+crash.log
